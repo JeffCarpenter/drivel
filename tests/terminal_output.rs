@@ -140,3 +140,25 @@ fn json_schema_output_round_trips_original_values() {
     assert_eq!(property.get("enum"), Some(&serde_json::json!([variant])));
     assert_eq!(document.get("required"), Some(&serde_json::json!([key])));
 }
+
+#[test]
+fn malformed_input_has_a_single_line_diagnostic() {
+    let input = "[\"bad\u{202e}\u{001b}\u{009b}";
+    for args in [&["describe"][..], &["--from-schema", "describe"][..]] {
+        let output = run_drivel(args, input);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let message = stderr(&output);
+        assert!(message.starts_with("Error parsing input"));
+        let line = message.strip_suffix('\n').expect("diagnostic newline");
+        assert!(!line.chars().any(char::is_control));
+        assert!(!line.contains('\u{202e}'));
+    }
+}
+
+#[test]
+fn enum_display_separates_multiple_values() {
+    let variants = ["a\n".to_owned(), "b".to_owned()].into_iter().collect();
+    let rendered = drivel::StringType::Enum { variants }.to_string();
+    assert!(rendered == "string (enum: a\\n, b)" || rendered == "string (enum: b, a\\n)");
+}

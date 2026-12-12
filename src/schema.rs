@@ -15,7 +15,9 @@ fn requires_terminal_escape(character: char) -> bool {
         )
 }
 
-pub(crate) fn escape_terminal_text(value: &str) -> Cow<'_, str> {
+/// Escapes control characters and delimiters for single-line terminal diagnostics.
+/// Ordinary text is returned without allocation.
+pub fn escape_terminal_text(value: &str) -> Cow<'_, str> {
     let Some((escape_start, _)) = value
         .char_indices()
         .find(|(_, character)| requires_terminal_escape(*character))
@@ -409,12 +411,14 @@ impl Display for StringType {
             StringType::Hostname => "string (hostname)".to_owned(),
             StringType::Url => "string (url)".to_owned(),
             StringType::Enum { variants } => {
-                let variants_vec = variants
-                    .iter()
-                    .map(|variant| escape_terminal_text(variant))
-                    .collect::<Vec<_>>();
-                let formatted = variants_vec.join(", ");
-                format!("string (enum: {})", formatted)
+                f.write_str("string (enum: ")?;
+                for (index, variant) in variants.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(&escape_terminal_text(variant))?;
+                }
+                return f.write_str(")");
             }
         };
         write!(f, "{}", text)
