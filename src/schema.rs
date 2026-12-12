@@ -1,4 +1,50 @@
-use std::fmt::Display;
+use std::borrow::Cow;
+use std::fmt::{Display, Write as _};
+
+fn requires_terminal_escape(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '"' | '\\'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{061c}'
+                | '\u{200e}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+pub(crate) fn escape_terminal_text(value: &str) -> Cow<'_, str> {
+    let Some((escape_start, _)) = value
+        .char_indices()
+        .find(|(_, character)| requires_terminal_escape(*character))
+    else {
+        return Cow::Borrowed(value);
+    };
+
+    let mut escaped = String::with_capacity(value.len());
+    escaped.push_str(&value[..escape_start]);
+
+    for character in value[escape_start..].chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\u{0c}' => escaped.push_str("\\f"),
+            character if requires_terminal_escape(character) => {
+                write!(&mut escaped, "\\u{{{:x}}}", character as u32)
+                    .expect("writing to a String cannot fail");
+            }
+            character => escaped.push(character),
+        }
+    }
+
+    Cow::Owned(escaped)
+}
 
 /// A trait for converting schema types to JSON Schema format.
 ///
@@ -363,7 +409,10 @@ impl Display for StringType {
             StringType::Hostname => "string (hostname)".to_owned(),
             StringType::Url => "string (url)".to_owned(),
             StringType::Enum { variants } => {
-                let variants_vec = variants.iter().cloned().collect::<Vec<_>>();
+                let variants_vec = variants
+                    .iter()
+                    .map(|variant| escape_terminal_text(variant))
+                    .collect::<Vec<_>>();
                 let formatted = variants_vec.join(", ");
                 format!("string (enum: {})", formatted)
             }
@@ -573,7 +622,7 @@ fn to_string_pretty_inner(schema_state: &SchemaState, depth: usize) -> String {
                 format!(
                     "{}\"{}\": {}",
                     indent_str,
-                    k,
+                    escape_terminal_text(k),
                     to_string_pretty_inner(v, depth + 1)
                 )
             });
@@ -582,7 +631,7 @@ fn to_string_pretty_inner(schema_state: &SchemaState, depth: usize) -> String {
                 format!(
                     "{}\"{}\": optional {}",
                     indent_str,
-                    k,
+                    escape_terminal_text(k),
                     to_string_pretty_inner(v, depth + 1)
                 )
             });
@@ -759,6 +808,39 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn terminal_text_borrows_ordinary_multilingual_text() {
+        let value = "plain café 東京 مرحبا";
+        let escaped = escape_terminal_text(value);
+
+        assert!(matches!(&escaped, Cow::Borrowed(_)));
+        assert_eq!(escaped, value);
+    }
+
+    #[test]
+    fn terminal_text_escapes_controls_and_delimiters() {
+        let escaped = escape_terminal_text("plain \"quoted\" \\ \n\r\t\u{001b}\u{009b}\u{2028}");
+
+        assert_eq!(
+            escaped,
+            "plain \\\"quoted\\\" \\\\ \\n\\r\\t\\u{1b}\\u{9b}\\u{2028}"
+        );
+        assert!(!escaped.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn terminal_text_escapes_every_bidi_control() {
+        let escaped = escape_terminal_text(
+            "\u{061c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}",
+        );
+
+        assert!(matches!(&escaped, Cow::Owned(_)));
+        assert_eq!(
+            escaped,
+            "\\u{61c}\\u{200e}\\u{200f}\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}"
+        );
+    }
+
     mod test_helpers {
         use super::*;
         use std::collections::{HashMap, HashSet};
@@ -833,6 +915,63 @@ mod tests {
 
         pub fn assert_schema_equals(schema: &SchemaState, expected: serde_json::Value) {
             assert_eq!(schema.to_json_schema(), expected);
+        }
+    }
+
+    mod human_readable_tests {
+        use super::test_helpers::*;
+        use super::*;
+
+        #[test]
+        fn ordinary_values_keep_existing_format() {
+            let schema = object_schema(
+                vec![("status", string_schema(enum_string(vec!["ready"])))],
+                vec![],
+            );
+
+            assert_eq!(
+                schema.to_string_pretty(),
+                "{\n  \"status\": string (enum: ready)\n}"
+            );
+        }
+
+        #[test]
+        fn object_keys_escape_terminal_controls() {
+            let schema = object_schema(
+                vec![("required\"\n\u{001b}[31m", SchemaState::Boolean)],
+                vec![("optional\r\u{009b}31m", SchemaState::Null)],
+            );
+            let rendered = schema.to_string_pretty();
+
+            assert!(rendered.contains("\"required\\\"\\n\\u{1b}[31m\": boolean"));
+            assert!(rendered.contains("\"optional\\r\\u{9b}31m\": optional null"));
+            assert_eq!(rendered.matches('\n').count(), 3);
+            assert!(!rendered.contains('\u{001b}'));
+            assert!(!rendered.contains('\u{009b}'));
+        }
+
+        #[test]
+        fn enum_values_escape_terminal_controls() {
+            let enum_type = enum_string(vec!["ready\n\u{001b}]0;title\u{0007}"]);
+
+            assert_eq!(
+                enum_type.to_string(),
+                "string (enum: ready\\n\\u{1b}]0;title\\u{7})"
+            );
+        }
+
+        #[test]
+        fn json_schema_preserves_original_strings() {
+            let key = "field\n\u{001b}[31m";
+            let variant = "value\r\u{009b}31m";
+            let schema = object_schema(
+                vec![(key, string_schema(enum_string(vec![variant])))],
+                vec![],
+            );
+            let json_schema = schema.to_json_schema();
+
+            assert_eq!(json_schema["properties"][key]["enum"], json!([variant]));
+            assert_eq!(json_schema["required"], json!([key]));
         }
     }
 
