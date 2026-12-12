@@ -1,4 +1,4 @@
-use crate::schema::{NumberType, SchemaState, StringType};
+use crate::schema::{escape_terminal_text, NumberType, SchemaState, StringType};
 use serde_json::{Map, Value};
 use std::fmt;
 
@@ -17,11 +17,19 @@ pub enum ParseSchemaError {
 impl fmt::Display for ParseSchemaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParseSchemaError::InvalidSchema(msg) => write!(f, "Invalid JSON Schema: {}", msg),
-            ParseSchemaError::UnsupportedFeature(msg) => {
-                write!(f, "Unsupported JSON Schema feature: {}", msg)
+            ParseSchemaError::InvalidSchema(msg) => {
+                write!(f, "Invalid JSON Schema: {}", escape_terminal_text(msg))
             }
-            ParseSchemaError::ValidationFailed(msg) => write!(f, "Validation failed: {}", msg),
+            ParseSchemaError::UnsupportedFeature(msg) => {
+                write!(
+                    f,
+                    "Unsupported JSON Schema feature: {}",
+                    escape_terminal_text(msg)
+                )
+            }
+            ParseSchemaError::ValidationFailed(msg) => {
+                write!(f, "Validation failed: {}", escape_terminal_text(msg))
+            }
         }
     }
 }
@@ -239,15 +247,19 @@ fn parse_string_with_format(
         "hostname" => Ok(SchemaState::String(StringType::Hostname)),
         _ => {
             // Warn about unsupported format but continue with constraints to avoid breaking parsing
-            eprintln!(
-                "Warning: Unsupported string format '{}', using basic string type",
-                format_str
-            );
+            eprintln!("{}", unsupported_string_format_warning(format_str));
             Ok(SchemaState::String(create_unknown_string_type(
                 min_length, max_length,
             )))
         }
     }
+}
+
+fn unsupported_string_format_warning(format_str: &str) -> String {
+    format!(
+        "Warning: Unsupported string format '{}', using basic string type",
+        escape_terminal_text(format_str)
+    )
 }
 
 fn create_unknown_string_type(min_length: Option<usize>, max_length: Option<usize>) -> StringType {
@@ -637,6 +649,14 @@ mod tests {
             }
             _ => panic!("Expected integer number schema with constraints"),
         }
+    }
+
+    #[test]
+    fn unsupported_format_warning_escapes_terminal_controls() {
+        assert_eq!(
+            unsupported_string_format_warning("custom\n\u{001b}]0;title\u{0007}"),
+            "Warning: Unsupported string format 'custom\\n\\u{1b}]0;title\\u{7}', using basic string type"
+        );
     }
 
     mod string_parsing {
@@ -1223,6 +1243,17 @@ mod tests {
 
     mod error_handling {
         use super::*;
+
+        #[test]
+        fn unsupported_type_error_escapes_terminal_controls() {
+            let schema = json!({"type": "forged\n\u{001b}[31m\u{009b}31m"});
+            let error = parse_json_schema(&schema).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "Unsupported JSON Schema feature: Type 'forged\\n\\u{1b}[31m\\u{9b}31m' not supported yet"
+            );
+        }
 
         #[test]
         fn object_with_invalid_properties_field() {

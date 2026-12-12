@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use drivel::{SchemaState, ToJsonSchema};
+use drivel::{escape_terminal_text, SchemaState, ToJsonSchema};
 use serde_json::Value;
 use serde_yaml2;
 use jemallocator::Jemalloc;
@@ -72,6 +72,7 @@ fn parse_json_or_yaml(s: &str) -> Result<Value, String> {
             )),
         },
     }
+    .map_err(|message| escape_terminal_text(&message).into_owned())
 }
 
 fn main() {
