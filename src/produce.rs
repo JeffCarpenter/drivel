@@ -11,7 +11,26 @@ use rand::{random, thread_rng, Rng};
 use rayon::prelude::*;
 use serde_json::Number;
 
-use crate::{NumberType, SchemaState, StringType};
+use crate::{
+    schema::validate_string_enum_variants, EmptyStringEnumError, NumberType, SchemaState,
+    StringType,
+};
+
+fn validate_string_enums(schema: &SchemaState) -> Result<(), EmptyStringEnumError> {
+    match schema {
+        SchemaState::String(StringType::Enum { variants }) => {
+            validate_string_enum_variants(variants)
+        }
+        SchemaState::Nullable(inner) | SchemaState::Array { schema: inner, .. } => {
+            validate_string_enums(inner)
+        }
+        SchemaState::Object { required, optional } => required
+            .values()
+            .chain(optional.values())
+            .try_for_each(validate_string_enums),
+        _ => Ok(()),
+    }
+}
 
 fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) -> serde_json::Value {
     match schema {
@@ -91,9 +110,14 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
                     }
                 }
                 StringType::Enum { variants } => {
-                    let variants_vec = variants.iter().cloned().collect::<Vec<_>>();
-                    let idx = thread_rng().gen_range(0..variants_vec.len());
-                    variants_vec[idx].clone()
+                    if variants.is_empty() {
+                        // An empty enum has no valid member to produce.
+                        String::new()
+                    } else {
+                        let variants_vec = variants.iter().cloned().collect::<Vec<_>>();
+                        let idx = thread_rng().gen_range(0..variants_vec.len());
+                        variants_vec[idx].clone()
+                    }
                 }
             };
             serde_json::Value::String(value)
@@ -174,16 +198,18 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
     }
 }
 
-/// Produces a JSON value based on the given schema.
-///
-/// This function generates a JSON value based on the provided schema state.
+/// Produces a `serde_json::Value` based on the given schema.
 ///
 /// # Arguments
 ///
 /// * `schema` - The schema state to produce JSON values for.
 /// * `repeat_n` - The number of times to repeat generation (used for arrays at the JSON root).
 ///
-/// # Returns
+/// # Empty enums
+///
+/// If generation reaches an empty string enum constructed through the Rust API, it emits an empty
+/// JSON string (`""`) for that value. JSON Schema parsing rejects empty string enums.
+/// Use [`try_produce`] to distinguish an empty enum from an enum whose only member is `""`.
 ///
 /// # Examples
 ///
@@ -206,4 +232,19 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
 /// ```
 pub fn produce(schema: &SchemaState, repeat_n: usize) -> serde_json::Value {
     produce_inner(schema, repeat_n, 0)
+}
+
+/// Produces a JSON value after checking every string enum in the schema.
+///
+/// # Errors
+///
+/// Returns [`EmptyStringEnumError`] if a string enum has no variants, even in an optional
+/// field, a nullable value, or an array that would generate no items. This check runs before
+/// random generation and does not validate other schema constraints.
+pub fn try_produce(
+    schema: &SchemaState,
+    repeat_n: usize,
+) -> Result<serde_json::Value, EmptyStringEnumError> {
+    validate_string_enums(schema)?;
+    Ok(produce(schema, repeat_n))
 }

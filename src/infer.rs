@@ -6,6 +6,7 @@ pub struct EnumInference {
     /// The maximum ratio of unique values to total values in a collection of strings for it to be considered an enum.
     pub max_unique_ratio: f64,
     /// The minimum number of values in a collection of strings for enum inference to be applied.
+    /// A value of zero is accepted, but inference still requires at least one observed string.
     pub min_sample_size: usize,
 }
 
@@ -257,7 +258,7 @@ fn merge(initial: SchemaState, new: SchemaState) -> SchemaState {
 fn apply_enum_inner(s: StringType, opts: &EnumInference) -> StringType {
     match &s {
         StringType::Unknown { strings_seen, .. } => {
-            if strings_seen.len() < opts.min_sample_size {
+            if strings_seen.is_empty() || strings_seen.len() < opts.min_sample_size {
                 return s;
             }
 
@@ -271,7 +272,7 @@ fn apply_enum_inner(s: StringType, opts: &EnumInference) -> StringType {
                 return s;
             }
 
-            StringType::Enum { variants }
+            StringType::try_enum(variants).unwrap_or(s)
         }
         _ => s,
     }
@@ -813,6 +814,33 @@ mod tests {
                     ],
                     min_length: Some(3),
                     max_length: Some(6)
+                }))
+            }
+        );
+    }
+
+    #[test]
+    fn zero_enum_minimum_keeps_empty_string_samples_unknown() {
+        let input = json!(["user@example.com", "https://example.com/path"]);
+        let options = InferenceOptions {
+            enum_inference: Some(EnumInference {
+                max_unique_ratio: 0.1,
+                min_sample_size: 0,
+            }),
+        };
+
+        let schema = infer_schema(input, &options);
+
+        assert_eq!(
+            schema,
+            SchemaState::Array {
+                min_length: 2,
+                max_length: 2,
+                schema: Box::new(SchemaState::String(StringType::Unknown {
+                    strings_seen: vec![],
+                    chars_seen: vec![],
+                    min_length: None,
+                    max_length: None,
                 }))
             }
         );

@@ -273,14 +273,6 @@ fn create_unknown_string_type(min_length: Option<usize>, max_length: Option<usiz
 
 fn parse_string_enum(enum_value: &Value) -> Result<SchemaState, ParseSchemaError> {
     let enum_array = require_array(enum_value, "Enum field")?;
-
-    // Validate that enum array is not empty
-    if enum_array.is_empty() {
-        return Err(ParseSchemaError::ValidationFailed(
-            "enum array cannot be empty".to_string(),
-        ));
-    }
-
     let mut variants = std::collections::HashSet::new();
 
     for item in enum_array {
@@ -288,7 +280,11 @@ fn parse_string_enum(enum_value: &Value) -> Result<SchemaState, ParseSchemaError
         variants.insert(string_value.to_string());
     }
 
-    Ok(SchemaState::String(StringType::Enum { variants }))
+    let string_type = StringType::try_enum(variants).map_err(|_| {
+        ParseSchemaError::ValidationFailed("enum array cannot be empty".to_string())
+    })?;
+
+    Ok(SchemaState::String(string_type))
 }
 
 fn parse_number_type(
