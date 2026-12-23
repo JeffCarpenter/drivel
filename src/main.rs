@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand};
 use drivel::{SchemaState, ToJsonSchema};
+use jemallocator::Jemalloc;
 use serde_json::Value;
 use serde_yaml2;
-use jemallocator::Jemalloc;
 
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
@@ -162,5 +162,45 @@ fn main() {
                 println!("{}", schema.to_string_pretty());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inference_options() -> drivel::InferenceOptions {
+        drivel::InferenceOptions {
+            enum_inference: None,
+        }
+    }
+
+    #[test]
+    fn cli_parser_infers_unsigned_single_document() {
+        let value = parse_json_or_yaml("18446744073709551615").unwrap();
+
+        assert_eq!(
+            drivel::infer_schema(value, &inference_options()),
+            SchemaState::Number(drivel::NumberType::Integer {
+                min: i128::from(u64::MAX),
+                max: i128::from(u64::MAX),
+            })
+        );
+    }
+
+    #[test]
+    fn cli_json_lines_merge_signed_and_unsigned_values() {
+        let values = "-9223372036854775808\n18446744073709551615"
+            .lines()
+            .map(|line| parse_json_or_yaml(line).unwrap())
+            .collect();
+
+        assert_eq!(
+            drivel::infer_schema_from_iter(values, &inference_options()),
+            SchemaState::Number(drivel::NumberType::Integer {
+                min: i128::from(i64::MIN),
+                max: i128::from(u64::MAX),
+            })
+        );
     }
 }

@@ -13,6 +13,49 @@ use serde_json::Number;
 
 use crate::{NumberType, SchemaState, StringType};
 
+fn json_number_from_i128(value: i128) -> Option<Number> {
+    if value < 0 {
+        i64::try_from(value).ok().map(Number::from)
+    } else {
+        u64::try_from(value).ok().map(Number::from)
+    }
+}
+
+fn integer_in_range<R: Rng + ?Sized>(rng: &mut R, min: i128, max: i128) -> Option<i128> {
+    if min < i128::from(i64::MIN) || max > i128::from(u64::MAX) {
+        return None;
+    }
+    if min < max {
+        Some(rng.gen_range(min..=max))
+    } else if min == max {
+        Some(min)
+    } else {
+        None
+    }
+}
+
+fn finite_float_in_range<R: Rng + ?Sized>(rng: &mut R, min: f64, max: f64) -> Option<f64> {
+    if min.is_nan() || max.is_nan() || min > max {
+        return None;
+    }
+    if min == max {
+        return min.is_finite().then_some(min);
+    }
+
+    let value = match (min.is_finite(), max.is_finite()) {
+        (true, true) if min >= 0.0 => min + (max - min) * rng.gen::<f64>(),
+        (true, true) if max <= 0.0 => max - (max - min) * rng.gen::<f64>(),
+        (true, true) if rng.gen::<bool>() => min * rng.gen::<f64>(),
+        (true, true) => max * rng.gen::<f64>(),
+        (false, true) if min == f64::NEG_INFINITY => max,
+        (true, false) if max == f64::INFINITY => min,
+        (false, false) if min == f64::NEG_INFINITY && max == f64::INFINITY => 0.0,
+        _ => return None,
+    };
+
+    (value.is_finite() && value >= min && value <= max).then_some(value)
+}
+
 fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) -> serde_json::Value {
     match schema {
         SchemaState::Initial | SchemaState::Null => serde_json::Value::Null,
@@ -100,32 +143,17 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
         }
         SchemaState::Number(number_type) => match *number_type {
             NumberType::Integer { min, max } => {
-                let number = if min != max {
-                    thread_rng().gen_range(min..=max)
-                } else {
-                    min
+                let Some(value) = integer_in_range(&mut thread_rng(), min, max) else {
+                    return serde_json::Value::Null;
                 };
-                serde_json::Value::Number(Number::from(number))
+                json_number_from_i128(value)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null)
             }
-            NumberType::Float { min, max } => {
-                let number = if min != max {
-                    // Handle infinite bounds and very large ranges safely
-                    let safe_min = if min.is_infinite() { -1e10 } else { min };
-                    let safe_max = if max.is_infinite() { 1e10 } else { max };
-
-                    // Check if the range would cause overflow
-                    let range_size = safe_max - safe_min;
-                    if !range_size.is_finite() || range_size > 1e15 {
-                        // Use a reasonable fallback range
-                        thread_rng().gen_range(0.0..=1000.0)
-                    } else {
-                        thread_rng().gen_range(safe_min..=safe_max)
-                    }
-                } else {
-                    min
-                };
-                serde_json::Value::Number(Number::from_f64(number).unwrap())
-            }
+            NumberType::Float { min, max } => finite_float_in_range(&mut thread_rng(), min, max)
+                .and_then(Number::from_f64)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null),
         },
         SchemaState::Boolean => serde_json::Value::Bool(random()),
         SchemaState::Array {
@@ -206,4 +234,107 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
 /// ```
 pub fn produce(schema: &SchemaState, repeat_n: usize) -> serde_json::Value {
     produce_inner(schema, repeat_n, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn produces_full_json_integer_boundaries() {
+        for (bound, expected) in [
+            (i128::from(i64::MIN), serde_json::json!(i64::MIN)),
+            ((1_i128 << 53) + 1, serde_json::json!((1_u64 << 53) + 1)),
+            (i128::from(u64::MAX), serde_json::json!(u64::MAX)),
+        ] {
+            let schema = SchemaState::Number(NumberType::Integer {
+                min: bound,
+                max: bound,
+            });
+            assert_eq!(produce(&schema, 1), expected);
+        }
+    }
+
+    #[test]
+    fn generated_integer_values_stay_in_exact_range() {
+        let mut rng = StdRng::seed_from_u64(0x1_17_E6_E2);
+        let ranges = [
+            (i128::from(i64::MIN), i128::from(i64::MAX)),
+            ((1_i128 << 53) + 1, i128::from(u64::MAX)),
+            (-1, i128::from(u64::MAX)),
+        ];
+
+        for (min, max) in ranges {
+            for _ in 0..256 {
+                let value = integer_in_range(&mut rng, min, max).unwrap();
+                let number = json_number_from_i128(value).map(serde_json::Value::Number);
+                let number = number.and_then(|value| {
+                    value
+                        .as_i64()
+                        .map(i128::from)
+                        .or_else(|| value.as_u64().map(i128::from))
+                });
+                assert!(number.is_some_and(|number| number >= min && number <= max));
+            }
+        }
+    }
+
+    #[test]
+    fn generated_float_values_stay_finite_and_in_range() {
+        let mut rng = StdRng::seed_from_u64(0xF10_A7);
+        let adjacent = f64::from_bits(1.0_f64.to_bits() + 1);
+        let ranges = [
+            (5.0, 5.0),
+            (1.0, adjacent),
+            (f64::MAX / 2.0, f64::MAX),
+            (-f64::MAX, f64::MAX),
+            (42.0, f64::INFINITY),
+            (f64::NEG_INFINITY, -42.0),
+            (f64::NEG_INFINITY, f64::INFINITY),
+        ];
+
+        for (min, max) in ranges {
+            for _ in 0..256 {
+                let value = finite_float_in_range(&mut rng, min, max).unwrap();
+                assert!(value.is_finite());
+                assert!(value >= min && value <= max);
+            }
+        }
+    }
+
+    #[test]
+    fn parsed_constraints_generate_values_within_bounds() {
+        let mut rng = StdRng::seed_from_u64(0xB0_0D_5);
+        let integer_schema = crate::parse_json_schema(&serde_json::json!({
+            "type": "integer",
+            "minimum": -1,
+            "maximum": u64::MAX
+        }))
+        .unwrap();
+        if let SchemaState::Number(NumberType::Integer { min, max }) = integer_schema {
+            for _ in 0..256 {
+                let value = integer_in_range(&mut rng, min, max).unwrap();
+                assert!(value >= -1 && value <= i128::from(u64::MAX));
+            }
+        } else {
+            panic!("integer constraints must parse as an integer range");
+        }
+
+        let float_schema = crate::parse_json_schema(&serde_json::json!({
+            "type": "number",
+            "minimum": -f64::MAX,
+            "maximum": f64::MAX
+        }))
+        .unwrap();
+        if let SchemaState::Number(NumberType::Float { min, max }) = float_schema {
+            for _ in 0..256 {
+                let value = finite_float_in_range(&mut rng, min, max).unwrap();
+                assert!(value.is_finite());
+                assert!(value >= -f64::MAX && value <= f64::MAX);
+            }
+        } else {
+            panic!("number constraints must parse as a float range");
+        }
+    }
 }

@@ -414,7 +414,7 @@ impl Display for StringType {
 ///     "type": "number"
 /// }));
 /// ```
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq, Debug, Clone, Copy)]
 pub enum NumberType {
     /// Integer numbers with tracked range bounds.
     ///
@@ -438,7 +438,11 @@ pub enum NumberType {
     ///
     /// When min equals max, the schema constrains the value to a single allowed integer.
     /// This effectively creates a constant value constraint.
-    Integer { min: i64, max: i64 },
+    ///
+    /// Bounds use `i128` so inference can represent every integer accepted by
+    /// `serde_json`, from `i64::MIN` through `u64::MAX`, without converting it
+    /// to a potentially lossy floating-point value.
+    Integer { min: i128, max: i128 },
 
     /// Floating-point numbers with tracked range bounds.
     ///
@@ -465,8 +469,10 @@ pub enum NumberType {
     ///
     /// # Precision Note
     ///
-    /// Float ranges use f64 precision. Be aware of potential floating-point
-    /// precision issues when working with very large numbers or high-precision decimals.
+    /// Float ranges use f64 precision. When integer and float observations are
+    /// combined, integer endpoints that are not exactly representable are rounded
+    /// outward to the adjacent f64 value. This can widen a range slightly, but it
+    /// never excludes an observed integer and is independent of merge order.
     Float { min: f64, max: f64 },
 }
 
@@ -782,7 +788,7 @@ mod tests {
             }
         }
 
-        pub fn integer_range(min: i64, max: i64) -> NumberType {
+        pub fn integer_range(min: i128, max: i128) -> NumberType {
             NumberType::Integer { min, max }
         }
 
@@ -1066,6 +1072,21 @@ mod tests {
             #[test]
             fn integer_zero_range_to_json_schema() {
                 let schema = number_schema(integer_range(0, 0));
+                assert_schema_equals(
+                    &schema,
+                    json!({
+                        "type": "integer"
+                    }),
+                );
+            }
+
+            #[test]
+            fn full_json_integer_range_to_json_schema() {
+                let schema = number_schema(NumberType::Integer {
+                    min: i128::from(i64::MIN),
+                    max: i128::from(u64::MAX),
+                });
+
                 assert_schema_equals(
                     &schema,
                     json!({

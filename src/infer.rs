@@ -13,6 +13,125 @@ pub struct InferenceOptions {
     pub enum_inference: Option<EnumInference>,
 }
 
+fn next_lower_f64(value: f64) -> f64 {
+    if value == f64::NEG_INFINITY {
+        value
+    } else if value == 0.0 {
+        -f64::from_bits(1)
+    } else if value > 0.0 {
+        f64::from_bits(value.to_bits() - 1)
+    } else {
+        f64::from_bits(value.to_bits() + 1)
+    }
+}
+
+fn next_upper_f64(value: f64) -> f64 {
+    if value == f64::INFINITY {
+        value
+    } else if value == 0.0 {
+        f64::from_bits(1)
+    } else if value > 0.0 {
+        f64::from_bits(value.to_bits() + 1)
+    } else {
+        f64::from_bits(value.to_bits() - 1)
+    }
+}
+
+/// Convert an exact integer endpoint to an f64 lower bound. A nearest-f64
+/// conversion that rounds upward is moved down one representable value.
+fn integer_lower_f64(value: i128) -> f64 {
+    let rounded = value as f64;
+    if rounded as i128 > value {
+        next_lower_f64(rounded)
+    } else {
+        rounded
+    }
+}
+
+/// Convert an exact integer endpoint to an f64 upper bound. A nearest-f64
+/// conversion that rounds downward is moved up one representable value.
+fn integer_upper_f64(value: i128) -> f64 {
+    let rounded = value as f64;
+    if (rounded as i128) < value {
+        next_upper_f64(rounded)
+    } else {
+        rounded
+    }
+}
+
+fn lower_bound(first: f64, second: f64) -> f64 {
+    if first == 0.0 && second == 0.0 {
+        -0.0
+    } else {
+        first.min(second)
+    }
+}
+
+fn upper_bound(first: f64, second: f64) -> f64 {
+    if first == 0.0 && second == 0.0 {
+        0.0
+    } else {
+        first.max(second)
+    }
+}
+
+fn merge_number_types(initial: NumberType, new: NumberType) -> NumberType {
+    match (initial, new) {
+        (
+            NumberType::Integer {
+                min: first_min,
+                max: first_max,
+            },
+            NumberType::Integer {
+                min: second_min,
+                max: second_max,
+            },
+        ) => NumberType::Integer {
+            min: cmp::min(first_min, second_min),
+            max: cmp::max(first_max, second_max),
+        },
+        (
+            NumberType::Float {
+                min: first_min,
+                max: first_max,
+            },
+            NumberType::Float {
+                min: second_min,
+                max: second_max,
+            },
+        ) => NumberType::Float {
+            min: lower_bound(first_min, second_min),
+            max: upper_bound(first_max, second_max),
+        },
+        (
+            NumberType::Float {
+                min: first_min,
+                max: first_max,
+            },
+            NumberType::Integer {
+                min: second_min,
+                max: second_max,
+            },
+        ) => NumberType::Float {
+            min: lower_bound(first_min, integer_lower_f64(second_min)),
+            max: upper_bound(first_max, integer_upper_f64(second_max)),
+        },
+        (
+            NumberType::Integer {
+                min: first_min,
+                max: first_max,
+            },
+            NumberType::Float {
+                min: second_min,
+                max: second_max,
+            },
+        ) => NumberType::Float {
+            min: lower_bound(integer_lower_f64(first_min), second_min),
+            max: upper_bound(integer_upper_f64(first_max), second_max),
+        },
+    }
+}
+
 fn merge(initial: SchemaState, new: SchemaState) -> SchemaState {
     match (initial, new) {
         (SchemaState::Initial, s)
@@ -81,61 +200,9 @@ fn merge(initial: SchemaState, new: SchemaState) -> SchemaState {
         }
 
         // --- Number merging ---
-        (
-            SchemaState::Number(NumberType::Float {
-                min: first_min,
-                max: first_max,
-            }),
-            SchemaState::Number(NumberType::Float {
-                min: second_min,
-                max: second_max,
-            }),
-        ) => SchemaState::Number(NumberType::Float {
-            min: first_min.min(second_min),
-            max: first_max.max(second_max),
-        }),
-
-        (
-            SchemaState::Number(NumberType::Float {
-                min: first_min,
-                max: first_max,
-            }),
-            SchemaState::Number(NumberType::Integer {
-                min: second_min,
-                max: second_max,
-            }),
-        ) => SchemaState::Number(NumberType::Float {
-            min: first_min.min(second_min as f64),
-            max: first_max.max(second_max as f64),
-        }),
-
-        (
-            SchemaState::Number(NumberType::Integer {
-                min: first_min,
-                max: first_max,
-            }),
-            SchemaState::Number(NumberType::Float {
-                min: second_min,
-                max: second_max,
-            }),
-        ) => SchemaState::Number(NumberType::Float {
-            min: (first_min as f64).min(second_min),
-            max: (first_max as f64).max(second_max),
-        }),
-
-        (
-            SchemaState::Number(NumberType::Integer {
-                min: first_min,
-                max: first_max,
-            }),
-            SchemaState::Number(NumberType::Integer {
-                min: second_min,
-                max: second_max,
-            }),
-        ) => SchemaState::Number(NumberType::Integer {
-            min: cmp::min(first_min, second_min),
-            max: cmp::max(first_max, second_max),
-        }),
+        (SchemaState::Number(first), SchemaState::Number(second)) => {
+            SchemaState::Number(merge_number_types(first, second))
+        }
 
         // --- Boolean merging ---
         (SchemaState::Boolean, SchemaState::Boolean) => SchemaState::Boolean,
@@ -354,17 +421,26 @@ pub fn infer_schema(json: serde_json::Value, options: &InferenceOptions) -> Sche
     let inferred = match json {
         serde_json::Value::Null => SchemaState::Null,
         serde_json::Value::String(value) => SchemaState::String(infer_string_type(&value)),
-        serde_json::Value::Number(n) => SchemaState::Number(if n.is_f64() {
-            NumberType::Float {
-                min: n.as_f64().unwrap(),
-                max: n.as_f64().unwrap(),
+        serde_json::Value::Number(n) => {
+            if let Some(value) = n.as_i64() {
+                SchemaState::Number(NumberType::Integer {
+                    min: i128::from(value),
+                    max: i128::from(value),
+                })
+            } else if let Some(value) = n.as_u64() {
+                SchemaState::Number(NumberType::Integer {
+                    min: i128::from(value),
+                    max: i128::from(value),
+                })
+            } else if let Some(value) = n.as_f64() {
+                SchemaState::Number(NumberType::Float {
+                    min: value,
+                    max: value,
+                })
+            } else {
+                SchemaState::Indefinite
             }
-        } else {
-            NumberType::Integer {
-                min: n.as_i64().unwrap(),
-                max: n.as_i64().unwrap(),
-            }
-        }),
+        }
         serde_json::Value::Bool(_) => SchemaState::Boolean,
         serde_json::Value::Array(array) => SchemaState::Array {
             min_length: array.len(),
@@ -450,6 +526,7 @@ pub fn infer_schema_from_iter(
 
 #[cfg(test)]
 mod tests {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
     use serde_json::json;
 
     use super::*;
@@ -568,6 +645,37 @@ mod tests {
             schema,
             SchemaState::Number(NumberType::Integer { min: 42, max: 42 })
         )
+    }
+
+    #[test]
+    fn infers_signed_integer_boundary() {
+        let input = json!(i64::MAX);
+        let options = no_enum_options();
+        let schema = infer_schema(input, &options);
+
+        assert_eq!(
+            schema,
+            SchemaState::Number(NumberType::Integer {
+                min: i128::from(i64::MAX),
+                max: i128::from(i64::MAX)
+            })
+        )
+    }
+
+    #[test]
+    fn infers_unsigned_integer_boundaries() {
+        let options = no_enum_options();
+
+        for value in [i64::MAX as u64 + 1, u64::MAX] {
+            let schema = infer_schema(json!(value), &options);
+            assert_eq!(
+                schema,
+                SchemaState::Number(NumberType::Integer {
+                    min: i128::from(value),
+                    max: i128::from(value)
+                })
+            );
+        }
     }
 
     #[test]
@@ -1079,6 +1187,181 @@ mod tests {
                     })
                 )])
             }
+        );
+    }
+
+    #[test]
+    fn merges_signed_and_unsigned_integer_ranges() {
+        let input = vec![json!(-1), json!(u64::MAX)];
+        let options = no_enum_options();
+        let schema = infer_schema_from_iter(input, &options);
+
+        assert_eq!(
+            schema,
+            SchemaState::Number(NumberType::Integer {
+                min: -1,
+                max: i128::from(u64::MAX)
+            })
+        );
+    }
+
+    #[test]
+    fn merges_unsigned_integer_boundaries() {
+        let input = vec![json!(i64::MAX as u64 + 1), json!(u64::MAX)];
+        let options = no_enum_options();
+        let schema = infer_schema_from_iter(input, &options);
+
+        assert_eq!(
+            schema,
+            SchemaState::Number(NumberType::Integer {
+                min: i128::from(i64::MAX) + 1,
+                max: i128::from(u64::MAX)
+            })
+        );
+    }
+
+    #[test]
+    fn mixed_numeric_bounds_contain_exact_integers() {
+        let integers = [
+            i128::from(i64::MIN),
+            -(1_i128 << 53) - 1,
+            (1_i128 << 53) + 1,
+            i128::from(i64::MAX) + 1,
+            i128::from(u64::MAX),
+        ];
+
+        for value in integers {
+            let below = merge_number_types(
+                NumberType::Float {
+                    min: -f64::MAX,
+                    max: -f64::MAX,
+                },
+                NumberType::Integer {
+                    min: value,
+                    max: value,
+                },
+            );
+            let above = merge_number_types(
+                NumberType::Integer {
+                    min: value,
+                    max: value,
+                },
+                NumberType::Float {
+                    min: f64::MAX,
+                    max: f64::MAX,
+                },
+            );
+
+            match (below, above) {
+                (
+                    NumberType::Float { max: lower_max, .. },
+                    NumberType::Float { min: upper_min, .. },
+                ) => {
+                    assert!(lower_max as i128 >= value);
+                    assert!(upper_min as i128 <= value);
+                }
+                _ => panic!("mixed numeric merges must produce float bounds"),
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_merge_properties_are_reproducible() {
+        let adjacent = next_upper_f64(1.0);
+        let samples = [
+            NumberType::Integer {
+                min: i128::from(i64::MIN),
+                max: i128::from(i64::MIN),
+            },
+            NumberType::Integer {
+                min: (1_i128 << 53) + 1,
+                max: (1_i128 << 53) + 1,
+            },
+            NumberType::Integer {
+                min: i128::from(u64::MAX),
+                max: i128::from(u64::MAX),
+            },
+            NumberType::Float {
+                min: -1.0,
+                max: -1.0,
+            },
+            NumberType::Float { min: 1.0, max: 1.0 },
+            NumberType::Float {
+                min: adjacent,
+                max: adjacent,
+            },
+            NumberType::Float {
+                min: -0.0,
+                max: -0.0,
+            },
+            NumberType::Float { min: 0.0, max: 0.0 },
+        ];
+        let mut rng = StdRng::seed_from_u64(0xD1_1E_1);
+
+        for _ in 0..1_024 {
+            let a = samples[rng.gen_range(0..samples.len())];
+            let b = samples[rng.gen_range(0..samples.len())];
+            let c = samples[rng.gen_range(0..samples.len())];
+
+            assert_eq!(merge_number_types(a, b), merge_number_types(b, a));
+            assert_eq!(
+                merge_number_types(merge_number_types(a, b), c),
+                merge_number_types(a, merge_number_types(b, c))
+            );
+        }
+    }
+
+    #[test]
+    fn float_zero_bounds_are_order_independent() {
+        let negative = NumberType::Float {
+            min: -0.0,
+            max: -0.0,
+        };
+        let positive = NumberType::Float { min: 0.0, max: 0.0 };
+
+        for merged in [
+            merge_number_types(negative, positive),
+            merge_number_types(positive, negative),
+        ] {
+            match merged {
+                NumberType::Float { min, max } => {
+                    assert_eq!(min.to_bits(), (-0.0_f64).to_bits());
+                    assert_eq!(max.to_bits(), 0.0_f64.to_bits());
+                }
+                _ => panic!("float inputs must merge into float bounds"),
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_integer_merges_preserve_exact_extrema() {
+        let mut rng = StdRng::seed_from_u64(0x1_128_64);
+        let mut expected_min = i128::MAX;
+        let mut expected_max = i128::MIN;
+        let mut input = Vec::new();
+
+        for _ in 0..1_024 {
+            let value = if rng.gen::<bool>() {
+                i128::from(rng.gen::<i64>())
+            } else {
+                i128::from(rng.gen::<u64>())
+            };
+            expected_min = expected_min.min(value);
+            expected_max = expected_max.max(value);
+            let json_value = if value < 0 {
+                json!(value as i64)
+            } else {
+                json!(value as u64)
+            };
+            input.push(json_value);
+        }
+
+        assert_eq!(
+            infer_schema_from_iter(input, &no_enum_options()),
+            SchemaState::Number(NumberType::Integer {
+                min: expected_min,
+                max: expected_max,
+            })
         );
     }
 }

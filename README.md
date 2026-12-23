@@ -139,6 +139,40 @@ Output:
 ]
 ```
 
+## Numeric precision and 0.4 migration
+
+Integer inference keeps exact bounds from `i64::MIN` through `u64::MAX`. When
+an integer range is combined with floating-point observations, drivel rounds an
+unrepresentable integer endpoint outward to the adjacent `f64`, so the inferred
+range never excludes an observed value.
+
+For imported JSON Schemas, integer bounds remain exact; fractional lower bounds
+are rounded up and fractional upper bounds are rounded down. `number` bounds
+that are exact integers are converted inward when needed, ensuring generated
+floating-point values stay within the declared constraints.
+
+This requires changing the public `NumberType::Integer` `min` and `max` fields
+from `i64` to `i128`. The `Integer` and `Float` variants remain the same, so
+existing exhaustive matches still cover every variant, but code that stores a
+bound in an explicitly typed `i64` must convert it:
+
+```rust
+// Before
+let min: i64 = -10;
+let old = drivel::NumberType::Integer { min, max: 10_i64 };
+
+// Migration
+let min: i64 = -10;
+let current = drivel::NumberType::Integer {
+    min: i128::from(min),
+    max: i128::from(10_i64),
+};
+```
+
+Because this is a public source-compatibility break, it must ship in the next
+breaking minor release for the current pre-1.0 crate: `0.4.0`, not a `0.3.x`
+patch release. This repository remains at `0.3.2` until that release is prepared.
+
 ## Contributing
 
 We welcome contributions from anyone interested in improving or extending drivel! Whether you have ideas for new features, bug fixes, or improvements to the documentation, feel free to open an issue or submit a pull request.

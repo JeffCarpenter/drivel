@@ -287,30 +287,132 @@ fn parse_number_type(
     warn_about_unsupported_number_features(schema_obj);
 
     if is_integer {
-        let min = min_value.map(|v| v as i64).unwrap_or(i64::MIN);
-        let max = max_value.map(|v| v as i64).unwrap_or(i64::MAX);
+        let min = min_value
+            .map(|value| integer_constraint(value, true))
+            .transpose()?
+            .unwrap_or(i128::from(i64::MIN));
+        let max = max_value
+            .map(|value| integer_constraint(value, false))
+            .transpose()?
+            .unwrap_or_else(|| {
+                if min_value.is_some() {
+                    i128::from(u64::MAX)
+                } else {
+                    i128::from(i64::MAX)
+                }
+            });
+
+        if min > max {
+            return Err(ParseSchemaError::ValidationFailed(
+                "minimum cannot be greater than maximum after integer rounding".to_string(),
+            ));
+        }
         Ok(SchemaState::Number(NumberType::Integer { min, max }))
     } else {
-        let min = min_value.unwrap_or(f64::NEG_INFINITY);
-        let max = max_value.unwrap_or(f64::INFINITY);
+        let min = min_value
+            .map(float_lower_constraint)
+            .unwrap_or(f64::NEG_INFINITY);
+        let max = max_value
+            .map(float_upper_constraint)
+            .unwrap_or(f64::INFINITY);
 
-        // Validate that finite ranges don't cause overflow in random generation
-        if min.is_finite() && max.is_finite() {
-            let range_size = max - min;
-            if !range_size.is_finite() || range_size <= 0.0 {
-                return Err(ParseSchemaError::ValidationFailed(
-                    "Invalid floating point range: range too large or invalid".to_string(),
-                ));
-            }
+        if min > max {
+            return Err(ParseSchemaError::ValidationFailed(
+                "minimum cannot be greater than maximum".to_string(),
+            ));
         }
 
         Ok(SchemaState::Number(NumberType::Float { min, max }))
     }
 }
 
+#[derive(Clone, Copy)]
+enum NumericConstraint {
+    Integer(i128),
+    Float(f64),
+}
+
+fn integer_constraint(value: NumericConstraint, is_lower: bool) -> Result<i128, ParseSchemaError> {
+    let value = match value {
+        NumericConstraint::Integer(value) => value,
+        NumericConstraint::Float(value) => {
+            let rounded = if is_lower {
+                value.ceil()
+            } else {
+                value.floor()
+            };
+            if !rounded.is_finite() {
+                return Err(ParseSchemaError::ValidationFailed(
+                    "integer constraint is not finite".to_string(),
+                ));
+            }
+            rounded as i128
+        }
+    };
+
+    if value < i128::from(i64::MIN) || value > i128::from(u64::MAX) {
+        return Err(ParseSchemaError::ValidationFailed(
+            "integer constraint is outside the supported JSON integer range".to_string(),
+        ));
+    }
+    Ok(value)
+}
+
+fn next_lower_f64(value: f64) -> f64 {
+    if value == f64::NEG_INFINITY {
+        value
+    } else if value == 0.0 {
+        -f64::from_bits(1)
+    } else if value > 0.0 {
+        f64::from_bits(value.to_bits() - 1)
+    } else {
+        f64::from_bits(value.to_bits() + 1)
+    }
+}
+
+fn next_upper_f64(value: f64) -> f64 {
+    if value == f64::INFINITY {
+        value
+    } else if value == 0.0 {
+        f64::from_bits(1)
+    } else if value > 0.0 {
+        f64::from_bits(value.to_bits() + 1)
+    } else {
+        f64::from_bits(value.to_bits() - 1)
+    }
+}
+
+fn float_lower_constraint(value: NumericConstraint) -> f64 {
+    match value {
+        NumericConstraint::Float(value) => value,
+        NumericConstraint::Integer(value) => {
+            let rounded = value as f64;
+            if (rounded as i128) < value {
+                next_upper_f64(rounded)
+            } else {
+                rounded
+            }
+        }
+    }
+}
+
+fn float_upper_constraint(value: NumericConstraint) -> f64 {
+    match value {
+        NumericConstraint::Float(value) => value,
+        NumericConstraint::Integer(value) => {
+            let rounded = value as f64;
+            if rounded as i128 > value {
+                next_lower_f64(rounded)
+            } else {
+                rounded
+            }
+        }
+    }
+}
+
 fn parse_number_constraints(
     schema_obj: &Map<String, Value>,
-) -> Result<(Option<f64>, Option<f64>), ParseSchemaError> {
+) -> Result<(Option<NumericConstraint>, Option<NumericConstraint>), ParseSchemaError> {
     let mut min_value = parse_numeric_field(schema_obj, "minimum")?;
     let mut max_value = parse_numeric_field(schema_obj, "maximum")?;
 
@@ -335,24 +437,29 @@ fn parse_number_constraints(
         max_value = Some(exclusive_max);
     }
 
-    validate_min_max_constraint(
-        min_value,
-        max_value,
-        "minimum cannot be greater than maximum",
-    )?;
-
     Ok((min_value, max_value))
 }
 
 fn parse_numeric_field(
     schema_obj: &Map<String, Value>,
     field_name: &str,
-) -> Result<Option<f64>, ParseSchemaError> {
+) -> Result<Option<NumericConstraint>, ParseSchemaError> {
     if let Some(value) = schema_obj.get(field_name) {
-        let number = value.as_f64().ok_or_else(|| {
+        let number = value.as_number().ok_or_else(|| {
             ParseSchemaError::InvalidSchema(format!("{} must be a number", field_name))
         })?;
-        Ok(Some(number))
+        if let Some(value) = number.as_i64() {
+            Ok(Some(NumericConstraint::Integer(i128::from(value))))
+        } else if let Some(value) = number.as_u64() {
+            Ok(Some(NumericConstraint::Integer(i128::from(value))))
+        } else if let Some(value) = number.as_f64() {
+            Ok(Some(NumericConstraint::Float(value)))
+        } else {
+            Err(ParseSchemaError::InvalidSchema(format!(
+                "{} must be a representable number",
+                field_name
+            )))
+        }
     } else {
         Ok(None)
     }
@@ -545,6 +652,7 @@ fn warn_about_unsupported_array_features(schema_obj: &Map<String, Value>) {
 mod tests {
     use super::*;
     use crate::schema::{NumberType, StringType};
+    use rand::{rngs::StdRng, Rng, SeedableRng};
     use serde_json::json;
 
     // Test utilities
@@ -624,8 +732,8 @@ mod tests {
 
     fn assert_integer_constraints(
         result: Result<SchemaState, ParseSchemaError>,
-        min: i64,
-        max: i64,
+        min: i128,
+        max: i128,
     ) {
         match result {
             Ok(SchemaState::Number(NumberType::Integer {
@@ -769,7 +877,7 @@ mod tests {
         fn parse_integer_without_constraints() {
             let schema = json!({"type": "integer"});
             let result = parse_json_schema(&schema);
-            assert_integer_constraints(result, i64::MIN, i64::MAX);
+            assert_integer_constraints(result, i128::from(i64::MIN), i128::from(i64::MAX));
         }
 
         #[test]
@@ -853,7 +961,7 @@ mod tests {
             let schema = json!({"type": "integer", "exclusiveMaximum": i64::MAX});
             let result = parse_json_schema(&schema);
             // Should parse successfully without crashing
-            assert_integer_constraints(result, i64::MIN, i64::MAX);
+            assert_integer_constraints(result, i128::from(i64::MIN), i128::from(i64::MAX));
         }
 
         #[test]
@@ -861,7 +969,120 @@ mod tests {
             let schema = json!({"type": "integer", "exclusiveMinimum": i64::MIN});
             let result = parse_json_schema(&schema);
             // Should parse successfully without crashing
-            assert_integer_constraints(result, i64::MIN, i64::MAX);
+            assert_integer_constraints(result, i128::from(i64::MIN), i128::from(u64::MAX));
+        }
+
+        #[test]
+        fn parse_integer_full_json_range_exactly() {
+            let schema = json!({
+                "type": "integer",
+                "minimum": i64::MIN,
+                "maximum": u64::MAX
+            });
+
+            assert_integer_constraints(
+                parse_json_schema(&schema),
+                i128::from(i64::MIN),
+                i128::from(u64::MAX),
+            );
+        }
+
+        #[test]
+        fn parse_unsigned_one_sided_integer_range() {
+            let schema = json!({
+                "type": "integer",
+                "minimum": u64::MAX
+            });
+
+            assert_integer_constraints(
+                parse_json_schema(&schema),
+                i128::from(u64::MAX),
+                i128::from(u64::MAX),
+            );
+        }
+
+        #[test]
+        fn parse_fractional_integer_constraints_inward() {
+            let schema = json!({
+                "type": "integer",
+                "minimum": 1.25,
+                "maximum": 4.75
+            });
+            assert_integer_constraints(parse_json_schema(&schema), 2, 4);
+
+            let empty = json!({
+                "type": "integer",
+                "minimum": 1.25,
+                "maximum": 1.75
+            });
+            assert!(parse_json_schema(&empty).is_err());
+        }
+
+        #[test]
+        fn reject_unrepresentable_integer_constraint() {
+            let schema = json!({
+                "type": "integer",
+                "minimum": u64::MAX as f64
+            });
+            let error = parse_json_schema(&schema).unwrap_err();
+
+            assert!(error
+                .to_string()
+                .contains("outside the supported JSON integer range"));
+        }
+
+        #[test]
+        fn parse_float_singleton_wide_and_adjacent_ranges() {
+            assert_float_constraints(
+                parse_json_schema(&json!({
+                    "type": "number",
+                    "minimum": 5.5,
+                    "maximum": 5.5
+                })),
+                5.5,
+                5.5,
+            );
+            assert_float_constraints(
+                parse_json_schema(&json!({
+                    "type": "number",
+                    "minimum": -f64::MAX,
+                    "maximum": f64::MAX
+                })),
+                -f64::MAX,
+                f64::MAX,
+            );
+
+            let adjacent = f64::from_bits(1.0_f64.to_bits() + 1);
+            assert_float_constraints(
+                parse_json_schema(&json!({
+                    "type": "number",
+                    "minimum": 1.0,
+                    "maximum": adjacent
+                })),
+                1.0,
+                adjacent,
+            );
+        }
+
+        #[test]
+        fn integer_parser_property_preserves_seeded_bounds() {
+            let mut rng = StdRng::seed_from_u64(0x5C_4E_A);
+
+            for _ in 0..512 {
+                let min = rng.gen::<i64>();
+                let max = rng.gen_range(i64::MAX as u64..=u64::MAX);
+                let schema = json!({
+                    "type": "integer",
+                    "minimum": min,
+                    "maximum": max
+                });
+
+                assert_integer_constraints(
+                    parse_json_schema(&schema),
+                    i128::from(min),
+                    i128::from(max),
+                );
+            }
         }
     }
 
