@@ -149,9 +149,18 @@ fn main() {
                 }
             };
 
-            let result = drivel::produce(&schema, n_repeat);
+            let result = match drivel::produce(&schema, n_repeat) {
+                Ok(result) => result,
+                Err(err) => {
+                    eprintln!("Error producing data: {}", err);
+                    std::process::exit(1);
+                }
+            };
             let stdout = std::io::stdout();
-            serde_json::to_writer_pretty(stdout, &result).unwrap();
+            if let Err(err) = serde_json::to_writer_pretty(stdout, &result) {
+                eprintln!("Error writing generated data: {}", err);
+                std::process::exit(1);
+            }
         }
         Mode::Describe { json_schema } => {
             if *json_schema {

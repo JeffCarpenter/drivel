@@ -1,3 +1,6 @@
+use crate::produce::{
+    effective_array_bounds, effective_float_bounds, effective_string_bounds, GenerationLimits,
+};
 use crate::schema::{NumberType, SchemaState, StringType};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -29,12 +32,112 @@ impl fmt::Display for ParseSchemaError {
 impl std::error::Error for ParseSchemaError {}
 
 pub fn parse_json_schema(schema_json: &Value) -> Result<SchemaState, ParseSchemaError> {
+    parse_json_schema_with_limits(schema_json, &GenerationLimits::default())
+}
+
+pub fn parse_json_schema_with_limits(
+    schema_json: &Value,
+    limits: &GenerationLimits,
+) -> Result<SchemaState, ParseSchemaError> {
+    limits
+        .validate()
+        .map_err(|error| ParseSchemaError::ValidationFailed(error.to_string()))?;
+    validate_schema_document_size(schema_json, limits)?;
+    parse_json_schema_inner(schema_json, limits, 0)
+}
+
+fn validate_schema_document_size(
+    schema_json: &Value,
+    limits: &GenerationLimits,
+) -> Result<(), ParseSchemaError> {
+    let mut stack = vec![schema_json];
+    let mut scheduled_nodes = 1usize;
+    let mut string_bytes = 0usize;
+
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::String(string) => {
+                string_bytes = string_bytes.checked_add(string.len()).ok_or_else(|| {
+                    ParseSchemaError::ValidationFailed(
+                        "schema string bytes overflowed while applying limits".to_string(),
+                    )
+                })?;
+            }
+            Value::Array(values) => {
+                scheduled_nodes = scheduled_nodes.checked_add(values.len()).ok_or_else(|| {
+                    ParseSchemaError::ValidationFailed(
+                        "schema node count overflowed while applying limits".to_string(),
+                    )
+                })?;
+                if scheduled_nodes > limits.max_schema_nodes {
+                    return Err(ParseSchemaError::ValidationFailed(format!(
+                        "schema node count exceeds the configured maximum of {}",
+                        limits.max_schema_nodes
+                    )));
+                }
+                stack.extend(values);
+            }
+            Value::Object(values) => {
+                scheduled_nodes = scheduled_nodes.checked_add(values.len()).ok_or_else(|| {
+                    ParseSchemaError::ValidationFailed(
+                        "schema node count overflowed while applying limits".to_string(),
+                    )
+                })?;
+                if scheduled_nodes > limits.max_schema_nodes {
+                    return Err(ParseSchemaError::ValidationFailed(format!(
+                        "schema node count exceeds the configured maximum of {}",
+                        limits.max_schema_nodes
+                    )));
+                }
+                for (key, value) in values {
+                    string_bytes = string_bytes.checked_add(key.len()).ok_or_else(|| {
+                        ParseSchemaError::ValidationFailed(
+                            "schema string bytes overflowed while applying limits".to_string(),
+                        )
+                    })?;
+                    stack.push(value);
+                }
+            }
+            _ => {}
+        }
+
+        if scheduled_nodes > limits.max_schema_nodes {
+            return Err(ParseSchemaError::ValidationFailed(format!(
+                "schema node count exceeds the configured maximum of {}",
+                limits.max_schema_nodes
+            )));
+        }
+        if string_bytes > limits.max_schema_bytes {
+            return Err(ParseSchemaError::ValidationFailed(format!(
+                "schema string bytes exceed the configured maximum of {}",
+                limits.max_schema_bytes
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_json_schema_inner(
+    schema_json: &Value,
+    limits: &GenerationLimits,
+    current_depth: usize,
+) -> Result<SchemaState, ParseSchemaError> {
+    if current_depth > limits.max_depth {
+        return Err(ParseSchemaError::ValidationFailed(format!(
+            "schema depth exceeds the configured maximum of {}",
+            limits.max_depth
+        )));
+    }
+
     let schema_obj = schema_json
         .as_object()
         .ok_or_else(|| ParseSchemaError::InvalidSchema("Schema must be an object".to_string()))?;
 
     if let Some(any_of) = schema_obj.get("anyOf") {
-        if let Some(nullable_schema) = try_parse_nullable_anyof_oneof(any_of)? {
+        if let Some(nullable_schema) =
+            try_parse_nullable_anyof_oneof(any_of, limits, current_depth)?
+        {
             return Ok(nullable_schema);
         }
         return Err(ParseSchemaError::UnsupportedFeature(
@@ -43,7 +146,9 @@ pub fn parse_json_schema(schema_json: &Value) -> Result<SchemaState, ParseSchema
     }
 
     if let Some(one_of) = schema_obj.get("oneOf") {
-        if let Some(nullable_schema) = try_parse_nullable_anyof_oneof(one_of)? {
+        if let Some(nullable_schema) =
+            try_parse_nullable_anyof_oneof(one_of, limits, current_depth)?
+        {
             return Ok(nullable_schema);
         }
         return Err(ParseSchemaError::UnsupportedFeature(
@@ -59,9 +164,9 @@ pub fn parse_json_schema(schema_json: &Value) -> Result<SchemaState, ParseSchema
 
     // Handle nullable types (arrays) vs single types (strings)
     if let Some(type_array) = type_field.as_array() {
-        parse_nullable_type(schema_obj, type_array)
+        parse_nullable_type(schema_obj, type_array, limits, current_depth)
     } else if let Some(type_str) = type_field.as_str() {
-        parse_single_type(schema_obj, type_str)
+        parse_single_type(schema_obj, type_str, limits, current_depth)
     } else {
         Err(ParseSchemaError::InvalidSchema(
             "Type field must be a string or array".to_string(),
@@ -72,15 +177,17 @@ pub fn parse_json_schema(schema_json: &Value) -> Result<SchemaState, ParseSchema
 fn parse_single_type(
     schema_obj: &Map<String, Value>,
     type_str: &str,
+    limits: &GenerationLimits,
+    current_depth: usize,
 ) -> Result<SchemaState, ParseSchemaError> {
     match type_str {
-        "string" => parse_string_type(schema_obj),
-        "number" => parse_number_type(schema_obj, false),
-        "integer" => parse_number_type(schema_obj, true),
+        "string" => parse_string_type(schema_obj, limits),
+        "number" => parse_number_type(schema_obj, false, limits),
+        "integer" => parse_number_type(schema_obj, true, limits),
         "boolean" => Ok(SchemaState::Boolean),
         "null" => Ok(SchemaState::Null),
-        "object" => parse_object_type(schema_obj),
-        "array" => parse_array_type(schema_obj),
+        "object" => parse_object_type(schema_obj, limits, current_depth),
+        "array" => parse_array_type(schema_obj, limits, current_depth),
         _ => Err(ParseSchemaError::UnsupportedFeature(format!(
             "Type '{}' not supported yet",
             type_str
@@ -91,6 +198,8 @@ fn parse_single_type(
 fn parse_nullable_type(
     schema_obj: &Map<String, Value>,
     type_array: &[Value],
+    limits: &GenerationLimits,
+    current_depth: usize,
 ) -> Result<SchemaState, ParseSchemaError> {
     if type_array.len() != 2 {
         return Err(ParseSchemaError::UnsupportedFeature(
@@ -131,12 +240,14 @@ fn parse_nullable_type(
         )
     })?;
 
-    let inner_schema = parse_single_type(schema_obj, inner_type)?;
+    let inner_schema = parse_single_type(schema_obj, inner_type, limits, current_depth + 1)?;
     Ok(SchemaState::Nullable(Box::new(inner_schema)))
 }
 
 fn try_parse_nullable_anyof_oneof(
     schema_array: &Value,
+    limits: &GenerationLimits,
+    current_depth: usize,
 ) -> Result<Option<SchemaState>, ParseSchemaError> {
     let array = require_array(schema_array, "anyOf/oneOf")?;
 
@@ -172,18 +283,21 @@ fn try_parse_nullable_anyof_oneof(
         let type_field = type_obj.get("type").unwrap();
         let type_str = type_field.as_str().unwrap();
 
-        let inner_schema = parse_single_type(type_obj, type_str)?;
+        let inner_schema = parse_single_type(type_obj, type_str, limits, current_depth + 1)?;
         Ok(Some(SchemaState::Nullable(Box::new(inner_schema))))
     } else {
         Ok(None) // Not a nullable pattern
     }
 }
 
-fn parse_string_type(schema_obj: &Map<String, Value>) -> Result<SchemaState, ParseSchemaError> {
-    let (min_length, max_length) = parse_string_length_constraints(schema_obj)?;
+fn parse_string_type(
+    schema_obj: &Map<String, Value>,
+    limits: &GenerationLimits,
+) -> Result<SchemaState, ParseSchemaError> {
+    let (min_length, max_length) = parse_string_length_constraints(schema_obj, limits)?;
 
     if let Some(enum_value) = schema_obj.get("enum") {
-        parse_string_enum(enum_value)
+        parse_string_enum(enum_value, limits)
     } else if let Some(format_value) = schema_obj.get("format") {
         parse_string_with_format(format_value, min_length, max_length)
     } else {
@@ -210,6 +324,7 @@ fn validate_min_max_constraint<T: PartialOrd>(
 
 fn parse_string_length_constraints(
     schema_obj: &Map<String, Value>,
+    limits: &GenerationLimits,
 ) -> Result<(Option<usize>, Option<usize>), ParseSchemaError> {
     let min_length = parse_optional_usize_field(schema_obj, "minLength")?;
     let max_length = parse_optional_usize_field(schema_obj, "maxLength")?;
@@ -219,6 +334,14 @@ fn parse_string_length_constraints(
         max_length,
         "minLength cannot be greater than maxLength",
     )?;
+
+    let (_, effective_max) = effective_string_bounds(min_length, max_length);
+    if effective_max > limits.max_string_length {
+        return Err(ParseSchemaError::ValidationFailed(format!(
+            "string length exceeds the configured maximum of {}",
+            limits.max_string_length
+        )));
+    }
 
     Ok((min_length, max_length))
 }
@@ -259,7 +382,10 @@ fn create_unknown_string_type(min_length: Option<usize>, max_length: Option<usiz
     }
 }
 
-fn parse_string_enum(enum_value: &Value) -> Result<SchemaState, ParseSchemaError> {
+fn parse_string_enum(
+    enum_value: &Value,
+    limits: &GenerationLimits,
+) -> Result<SchemaState, ParseSchemaError> {
     let enum_array = require_array(enum_value, "Enum field")?;
 
     // Validate that enum array is not empty
@@ -269,10 +395,37 @@ fn parse_string_enum(enum_value: &Value) -> Result<SchemaState, ParseSchemaError
         ));
     }
 
+    if enum_array.len() > limits.max_enum_variants {
+        return Err(ParseSchemaError::ValidationFailed(format!(
+            "enum variant count exceeds the configured maximum of {}",
+            limits.max_enum_variants
+        )));
+    }
+
     let mut variants = std::collections::HashSet::new();
+    let mut enum_bytes = 0usize;
 
     for item in enum_array {
         let string_value = require_string(item, "All enum values")?;
+        if string_value.chars().count() > limits.max_string_length {
+            return Err(ParseSchemaError::ValidationFailed(format!(
+                "enum string length exceeds the configured maximum of {}",
+                limits.max_string_length
+            )));
+        }
+        enum_bytes = enum_bytes
+            .checked_add(string_value.len())
+            .ok_or_else(|| {
+                ParseSchemaError::ValidationFailed(
+                    "enum string bytes overflowed while applying limits".to_string(),
+                )
+            })?;
+        if enum_bytes > limits.max_enum_bytes {
+            return Err(ParseSchemaError::ValidationFailed(format!(
+                "enum string bytes exceed the configured maximum of {}",
+                limits.max_enum_bytes
+            )));
+        }
         variants.insert(string_value.to_string());
     }
 
@@ -282,6 +435,7 @@ fn parse_string_enum(enum_value: &Value) -> Result<SchemaState, ParseSchemaError
 fn parse_number_type(
     schema_obj: &Map<String, Value>,
     is_integer: bool,
+    limits: &GenerationLimits,
 ) -> Result<SchemaState, ParseSchemaError> {
     let (min_value, max_value) = parse_number_constraints(schema_obj)?;
     warn_about_unsupported_number_features(schema_obj);
@@ -294,15 +448,8 @@ fn parse_number_type(
         let min = min_value.unwrap_or(f64::NEG_INFINITY);
         let max = max_value.unwrap_or(f64::INFINITY);
 
-        // Validate that finite ranges don't cause overflow in random generation
-        if min.is_finite() && max.is_finite() {
-            let range_size = max - min;
-            if !range_size.is_finite() || range_size <= 0.0 {
-                return Err(ParseSchemaError::ValidationFailed(
-                    "Invalid floating point range: range too large or invalid".to_string(),
-                ));
-            }
-        }
+        effective_float_bounds(min, max, limits.max_float_range)
+            .map_err(|error| ParseSchemaError::ValidationFailed(error.to_string()))?;
 
         Ok(SchemaState::Number(NumberType::Float { min, max }))
     }
@@ -372,12 +519,17 @@ fn warn_about_unsupported_number_features(schema_obj: &Map<String, Value>) {
     }
 }
 
-fn parse_object_type(schema_obj: &Map<String, Value>) -> Result<SchemaState, ParseSchemaError> {
+fn parse_object_type(
+    schema_obj: &Map<String, Value>,
+    limits: &GenerationLimits,
+    current_depth: usize,
+) -> Result<SchemaState, ParseSchemaError> {
     let empty_map = serde_json::Map::new();
     let properties = get_object_field(schema_obj, "properties")?.unwrap_or(&empty_map);
 
     let required_names = parse_required_field_names(schema_obj)?;
-    let (required_fields, optional_fields) = parse_object_properties(properties, &required_names)?;
+    let (required_fields, optional_fields) =
+        parse_object_properties(properties, &required_names, limits, current_depth)?;
 
     warn_about_unsupported_object_features(schema_obj);
 
@@ -407,12 +559,14 @@ fn parse_required_field_names(
 fn parse_object_properties(
     properties: &Map<String, Value>,
     required_names: &std::collections::HashSet<String>,
+    limits: &GenerationLimits,
+    current_depth: usize,
 ) -> Result<ObjectProperties, ParseSchemaError> {
     let mut required_fields = std::collections::HashMap::new();
     let mut optional_fields = std::collections::HashMap::new();
 
     for (property_name, property_schema) in properties {
-        let parsed_schema = parse_json_schema(property_schema)?;
+        let parsed_schema = parse_json_schema_inner(property_schema, limits, current_depth + 1)?;
 
         if required_names.contains(property_name) {
             required_fields.insert(property_name.clone(), parsed_schema);
@@ -438,16 +592,20 @@ fn warn_about_unsupported_object_features(schema_obj: &Map<String, Value>) {
     }
 }
 
-fn parse_array_type(schema_obj: &Map<String, Value>) -> Result<SchemaState, ParseSchemaError> {
+fn parse_array_type(
+    schema_obj: &Map<String, Value>,
+    limits: &GenerationLimits,
+    current_depth: usize,
+) -> Result<SchemaState, ParseSchemaError> {
     // Parse the items schema
     let items_schema = schema_obj.get("items").ok_or_else(|| {
         ParseSchemaError::InvalidSchema("Array schema must have an 'items' field".to_string())
     })?;
 
-    let parsed_items_schema = parse_json_schema(items_schema)?;
+    let parsed_items_schema = parse_json_schema_inner(items_schema, limits, current_depth + 1)?;
 
     // Parse array constraints
-    let (min_items, max_items) = parse_array_constraints(schema_obj)?;
+    let (min_items, max_items) = parse_array_constraints(schema_obj, limits)?;
 
     // Warn about unsupported array features
     warn_about_unsupported_array_features(schema_obj);
@@ -461,6 +619,7 @@ fn parse_array_type(schema_obj: &Map<String, Value>) -> Result<SchemaState, Pars
 
 fn parse_array_constraints(
     schema_obj: &Map<String, Value>,
+    limits: &GenerationLimits,
 ) -> Result<(usize, usize), ParseSchemaError> {
     let min_items_opt = parse_optional_usize_field(schema_obj, "minItems")?;
     let max_items_opt = parse_optional_usize_field(schema_obj, "maxItems")?;
@@ -471,8 +630,20 @@ fn parse_array_constraints(
         "minItems cannot be greater than maxItems",
     )?;
 
-    let min_items = min_items_opt.unwrap_or(0);
-    let max_items = max_items_opt.unwrap_or(/* sane default */ 16);
+    let (min_items, max_items) = effective_array_bounds(min_items_opt, max_items_opt);
+
+    validate_min_max_constraint(
+        Some(min_items),
+        Some(max_items),
+        "minItems cannot be greater than maxItems",
+    )?;
+
+    if max_items > limits.max_array_length {
+        return Err(ParseSchemaError::ValidationFailed(format!(
+            "array length exceeds the configured maximum of {}",
+            limits.max_array_length
+        )));
+    }
 
     Ok((min_items, max_items))
 }
@@ -485,7 +656,13 @@ fn parse_optional_usize_field(
         let number = value.as_u64().ok_or_else(|| {
             ParseSchemaError::InvalidSchema(format!("{} must be a number", field_name))
         })?;
-        Ok(Some(number as usize))
+        let number = usize::try_from(number).map_err(|_| {
+            ParseSchemaError::ValidationFailed(format!(
+                "{} is too large for this platform",
+                field_name
+            ))
+        })?;
+        Ok(Some(number))
     } else {
         Ok(None)
     }
@@ -1305,6 +1482,68 @@ mod tests {
                     .to_string()
                     .contains("minItems cannot be greater than maxItems"));
             }
+        }
+
+        #[test]
+        fn array_minimum_normalizes_default_maximum() {
+            let schema = json!({
+                "type": "array",
+                "items": {"type": "boolean"},
+                "minItems": 17
+            });
+
+            match parse_json_schema(&schema) {
+                Ok(SchemaState::Array {
+                    min_length,
+                    max_length,
+                    ..
+                }) => {
+                    assert_eq!(min_length, 17);
+                    assert_eq!(max_length, 17);
+                }
+                _ => panic!("Expected one-sided array bounds to be normalized"),
+            }
+        }
+
+        #[test]
+        fn rejects_constraints_above_configured_limits() {
+            let limits = GenerationLimits {
+                max_string_length: 8,
+                max_array_length: 4,
+                ..GenerationLimits::default()
+            };
+
+            assert!(parse_json_schema_with_limits(
+                &json!({"type": "string", "minLength": 9}),
+                &limits
+            )
+            .is_err());
+            assert!(parse_json_schema_with_limits(
+                &json!({
+                    "type": "array",
+                    "items": {"type": "boolean"},
+                    "minItems": 5,
+                    "maxItems": 5
+                }),
+                &limits
+            )
+            .is_err());
+        }
+
+        #[test]
+        fn rejects_enum_before_cloning_excess_variants() {
+            let limits = GenerationLimits {
+                max_enum_variants: 2,
+                ..GenerationLimits::default()
+            };
+            let schema = json!({"type": "string", "enum": ["a", "b", "c"]});
+
+            let result = parse_json_schema_with_limits(&schema, &limits);
+            assert!(result.is_err());
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("enum variant count"));
         }
     }
 }
