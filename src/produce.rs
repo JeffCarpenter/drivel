@@ -91,9 +91,15 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
                     }
                 }
                 StringType::Enum { variants } => {
-                    let variants_vec = variants.iter().cloned().collect::<Vec<_>>();
-                    let idx = thread_rng().gen_range(0..variants_vec.len());
-                    variants_vec[idx].clone()
+                    if variants.is_empty() {
+                        // Manually constructed empty enums have no valid member to produce.
+                        // `produce` is infallible, so use a deterministic empty-string fallback.
+                        String::new()
+                    } else {
+                        let variants_vec = variants.iter().cloned().collect::<Vec<_>>();
+                        let idx = thread_rng().gen_range(0..variants_vec.len());
+                        variants_vec[idx].clone()
+                    }
                 }
             };
             serde_json::Value::String(value)
@@ -184,6 +190,12 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
 /// * `repeat_n` - The number of times to repeat generation (used for arrays at the JSON root).
 ///
 /// # Returns
+///
+/// # Malformed schemas
+///
+/// A manually constructed string enum with no variants has no valid member to produce. Since this
+/// function is infallible, it returns a deterministic empty JSON string for that malformed state.
+/// JSON Schema parsing continues to reject empty enums before they reach generation.
 ///
 /// # Examples
 ///
