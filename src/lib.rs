@@ -9,5 +9,5 @@ mod schema;
 
 pub use infer::*;
 pub use parse_schema::*;
-pub use produce::produce;
+pub use produce::{produce, try_produce};
 pub use schema::*;

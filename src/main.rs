@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use drivel::{SchemaState, ToJsonSchema};
 use serde_json::Value;
 use serde_yaml2;
+
 use jemallocator::Jemalloc;
 
 #[global_allocator]
@@ -41,7 +42,7 @@ struct Args {
     #[arg(long, global = true)]
     enum_max_uniq: Option<f64>,
 
-    /// The minimum sample size of strings before enum inference will be attempted. Default = 1.
+    /// Minimum string sample size for enum inference. Zero still requires one observation. Default = 1.
     #[arg(long, global = true)]
     enum_min_n: Option<usize>,
 }
@@ -149,7 +150,13 @@ fn main() {
                 }
             };
 
-            let result = drivel::produce(&schema, n_repeat);
+            let result = match drivel::try_produce(&schema, n_repeat) {
+                Ok(result) => result,
+                Err(err) => {
+                    eprintln!("Unable to produce data: {}", err);
+                    std::process::exit(1);
+                }
+            };
             let stdout = std::io::stdout();
             serde_json::to_writer_pretty(stdout, &result).unwrap();
         }

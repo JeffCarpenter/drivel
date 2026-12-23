@@ -316,6 +316,10 @@ pub enum StringType {
     ///
     /// * `variants` - Set of all distinct string values observed
     ///
+    /// Call [`StringType::try_enum`] to reject an empty set when constructing this variant. The
+    /// public variant remains directly constructible for source compatibility, so callers can
+    /// still create an unchecked empty enum.
+    ///
     /// # JSON Schema Output
     ///
     /// Generates a JSON Schema with `type: "string"` and an `enum` array
@@ -330,6 +334,41 @@ pub enum StringType {
     Enum {
         variants: std::collections::HashSet<String>,
     },
+}
+
+/// Error returned when a string enum has no variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmptyStringEnumError;
+
+impl Display for EmptyStringEnumError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "string enum must contain at least one variant")
+    }
+}
+
+impl std::error::Error for EmptyStringEnumError {}
+
+pub(crate) fn validate_string_enum_variants(
+    variants: &std::collections::HashSet<String>,
+) -> Result<(), EmptyStringEnumError> {
+    if variants.is_empty() {
+        Err(EmptyStringEnumError)
+    } else {
+        Ok(())
+    }
+}
+
+impl StringType {
+    /// Constructs a string enum after checking that it contains at least one variant.
+    ///
+    /// Direct construction through [`StringType::Enum`] remains possible for source compatibility
+    /// and does not perform this check.
+    pub fn try_enum(
+        variants: std::collections::HashSet<String>,
+    ) -> Result<Self, EmptyStringEnumError> {
+        validate_string_enum_variants(&variants)?;
+        Ok(Self::Enum { variants })
+    }
 }
 
 impl Display for StringType {

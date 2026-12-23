@@ -6,6 +6,7 @@ pub struct EnumInference {
     /// The maximum ratio of unique values to total values in a collection of strings for it to be considered an enum.
     pub max_unique_ratio: f64,
     /// The minimum number of values in a collection of strings for enum inference to be applied.
+    /// A value of zero is accepted, but inference still requires at least one observed string.
     pub min_sample_size: usize,
 }
 
@@ -271,7 +272,7 @@ fn apply_enum_inner(s: StringType, opts: &EnumInference) -> StringType {
                 return s;
             }
 
-            StringType::Enum { variants }
+            StringType::try_enum(variants).unwrap_or(s)
         }
         _ => s,
     }
