@@ -1,6 +1,10 @@
-use crate::{infer_string::infer_string_type, NumberType, SchemaState, StringType};
+use crate::{
+    depth::drop_json_values, infer_string::infer_string_type, NestingBudget, NestingDepthError,
+    NumberType, SchemaState, StringType,
+};
 use rayon::prelude::*;
 use std::cmp;
+use std::fmt;
 
 pub struct EnumInference {
     /// The maximum ratio of unique values to total values in a collection of strings for it to be considered an enum.
@@ -11,6 +15,28 @@ pub struct EnumInference {
 
 pub struct InferenceOptions {
     pub enum_inference: Option<EnumInference>,
+}
+
+/// Error returned when schema inference cannot safely process an input.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InferenceError {
+    NestingDepthExceeded(NestingDepthError),
+}
+
+impl fmt::Display for InferenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NestingDepthExceeded(err) => write!(f, "{}", err),
+        }
+    }
+}
+
+impl std::error::Error for InferenceError {}
+
+impl From<NestingDepthError> for InferenceError {
+    fn from(value: NestingDepthError) -> Self {
+        Self::NestingDepthExceeded(value)
+    }
 }
 
 fn merge(initial: SchemaState, new: SchemaState) -> SchemaState {
@@ -351,6 +377,32 @@ fn apply_enum_recursive(s: SchemaState, opts: &EnumInference) -> SchemaState {
 /// );
 /// ```
 pub fn infer_schema(json: serde_json::Value, options: &InferenceOptions) -> SchemaState {
+    try_infer_schema(json, options).unwrap_or_else(|err| panic!("{}", err))
+}
+
+/// Infers a schema using the default nesting budget and returns unsafe inputs as errors.
+pub fn try_infer_schema(
+    json: serde_json::Value,
+    options: &InferenceOptions,
+) -> Result<SchemaState, InferenceError> {
+    try_infer_schema_with_budget(json, options, NestingBudget::default())
+}
+
+/// Infers a schema while enforcing the supplied nesting budget.
+pub fn try_infer_schema_with_budget(
+    json: serde_json::Value,
+    options: &InferenceOptions,
+    budget: NestingBudget,
+) -> Result<SchemaState, InferenceError> {
+    if let Err(err) = budget.check_json(&json) {
+        drop_json_values(vec![json]);
+        return Err(err.into());
+    }
+
+    Ok(infer_schema_inner(json, options))
+}
+
+fn infer_schema_inner(json: serde_json::Value, options: &InferenceOptions) -> SchemaState {
     let inferred = match json {
         serde_json::Value::Null => SchemaState::Null,
         serde_json::Value::String(value) => SchemaState::String(infer_string_type(&value)),
@@ -369,12 +421,12 @@ pub fn infer_schema(json: serde_json::Value, options: &InferenceOptions) -> Sche
         serde_json::Value::Array(array) => SchemaState::Array {
             min_length: array.len(),
             max_length: array.len(),
-            schema: Box::new(infer_schema_from_iter(array, options)),
+            schema: Box::new(infer_schema_from_iter_inner(array, options)),
         },
         serde_json::Value::Object(object) => SchemaState::Object {
             required: object
                 .into_iter()
-                .map(|(k, v)| (k, infer_schema(v, options)))
+                .map(|(k, v)| (k, infer_schema_inner(v, options)))
                 .collect(),
             optional: std::collections::HashMap::new(),
         },
@@ -442,9 +494,41 @@ pub fn infer_schema_from_iter(
     values: Vec<serde_json::Value>,
     options: &InferenceOptions,
 ) -> SchemaState {
+    try_infer_schema_from_iter(values, options).unwrap_or_else(|err| panic!("{}", err))
+}
+
+/// Infers a merged schema using the default nesting budget.
+pub fn try_infer_schema_from_iter(
+    values: Vec<serde_json::Value>,
+    options: &InferenceOptions,
+) -> Result<SchemaState, InferenceError> {
+    try_infer_schema_from_iter_with_budget(values, options, NestingBudget::default())
+}
+
+/// Infers a merged schema while enforcing the supplied nesting budget.
+pub fn try_infer_schema_from_iter_with_budget(
+    values: Vec<serde_json::Value>,
+    options: &InferenceOptions,
+    budget: NestingBudget,
+) -> Result<SchemaState, InferenceError> {
+    if let Some(err) = values
+        .iter()
+        .find_map(|value| budget.check_json(value).err())
+    {
+        drop_json_values(values);
+        return Err(err.into());
+    }
+
+    Ok(infer_schema_from_iter_inner(values, options))
+}
+
+fn infer_schema_from_iter_inner(
+    values: Vec<serde_json::Value>,
+    options: &InferenceOptions,
+) -> SchemaState {
     values
         .into_par_iter()
-        .map(|value| infer_schema(value, options))
+        .map(|value| infer_schema_inner(value, options))
         .reduce(|| SchemaState::Initial, merge)
 }
 
@@ -458,6 +542,26 @@ mod tests {
         InferenceOptions {
             enum_inference: None,
         }
+    }
+
+    #[test]
+    fn inference_enforces_nesting_budget() {
+        let options = no_enum_options();
+
+        assert!(matches!(
+            try_infer_schema_with_budget(
+                json!([[[null]]]),
+                &options,
+                NestingBudget::new(2)
+            ),
+            Err(InferenceError::NestingDepthExceeded(_))
+        ));
+        assert!(try_infer_schema_with_budget(
+            json!([[null]]),
+            &options,
+            NestingBudget::new(2)
+        )
+        .is_ok());
     }
 
     #[test]

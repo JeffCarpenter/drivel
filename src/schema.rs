@@ -1,3 +1,4 @@
+use crate::depth::{NestingBudget, NestingDepthError};
 use std::fmt::Display;
 
 /// A trait for converting schema types to JSON Schema format.
@@ -638,59 +639,121 @@ impl SchemaState {
     /// }
     /// ```
     pub fn to_string_pretty(&self) -> String {
-        to_string_pretty_inner(self, 0)
+        self.try_to_string_pretty()
+            .unwrap_or_else(|err| panic!("Unable to render schema: {}", err))
+    }
+
+    /// Renders the schema using the default nesting budget.
+    pub fn try_to_string_pretty(&self) -> Result<String, NestingDepthError> {
+        self.try_to_string_pretty_with_budget(NestingBudget::default())
+    }
+
+    /// Renders the schema while enforcing the supplied nesting budget.
+    pub fn try_to_string_pretty_with_budget(
+        &self,
+        budget: NestingBudget,
+    ) -> Result<String, NestingDepthError> {
+        budget.check_schema(self)?;
+        Ok(to_string_pretty_inner(self, 0))
+    }
+
+    /// Converts the schema using the default nesting budget.
+    pub fn try_to_json_schema(&self) -> Result<serde_json::Value, NestingDepthError> {
+        self.try_to_json_schema_with_budget(NestingBudget::default())
+    }
+
+    /// Converts the schema while enforcing the supplied nesting budget.
+    pub fn try_to_json_schema_with_budget(
+        &self,
+        budget: NestingBudget,
+    ) -> Result<serde_json::Value, NestingDepthError> {
+        budget.check_schema(self)?;
+        Ok(to_json_schema_inner(self))
+    }
+
+    /// Converts the schema to a complete document using the default nesting budget.
+    pub fn try_to_json_schema_document(
+        &self,
+    ) -> Result<serde_json::Value, NestingDepthError> {
+        self.try_to_json_schema_document_with_budget(NestingBudget::default())
+    }
+
+    /// Converts the schema to a complete document while enforcing the supplied nesting budget.
+    pub fn try_to_json_schema_document_with_budget(
+        &self,
+        budget: NestingBudget,
+    ) -> Result<serde_json::Value, NestingDepthError> {
+        let schema = self.try_to_json_schema_with_budget(budget)?;
+        let mut doc = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Inferred Schema",
+            "description": "Schema inferred by drivel from sample data"
+        });
+
+        if let serde_json::Value::Object(schema_obj) = schema {
+            if let serde_json::Value::Object(doc_obj) = &mut doc {
+                doc_obj.extend(schema_obj);
+            }
+        }
+
+        Ok(doc)
+    }
+}
+
+fn to_json_schema_inner(schema_state: &SchemaState) -> serde_json::Value {
+    match schema_state {
+        SchemaState::Boolean => serde_json::json!({ "type": "boolean" }),
+        SchemaState::Null => serde_json::json!({ "type": "null" }),
+        SchemaState::Initial | SchemaState::Indefinite => serde_json::json!({}),
+        SchemaState::String(string_type) => string_type.to_json_schema(),
+        SchemaState::Number(number_type) => number_type.to_json_schema(),
+        SchemaState::Nullable(inner) => {
+            let mut inner_schema = to_json_schema_inner(inner);
+
+            // Convert single type to array with null
+            if let Some(type_value) = inner_schema.get("type") {
+                if let Some(type_str) = type_value.as_str() {
+                    inner_schema["type"] = serde_json::json!([type_str, "null"]);
+                }
+            }
+
+            inner_schema
+        }
+        SchemaState::Array { schema, .. } => {
+            serde_json::json!({
+                "type": "array",
+                "items": to_json_schema_inner(schema)
+            })
+        }
+        SchemaState::Object { required, optional } => {
+            let mut properties = serde_json::Map::new();
+            let mut required_fields = Vec::new();
+
+            // Add required fields
+            for (key, schema) in required {
+                properties.insert(key.clone(), to_json_schema_inner(schema));
+                required_fields.push(key.clone());
+            }
+
+            // Add optional fields
+            for (key, schema) in optional {
+                properties.insert(key.clone(), to_json_schema_inner(schema));
+            }
+
+            serde_json::json!({
+                "type": "object",
+                "properties": properties,
+                "required": required_fields,
+                "additionalProperties": false
+            })
+        }
     }
 }
 
 impl ToJsonSchema for SchemaState {
     fn to_json_schema(&self) -> serde_json::Value {
-        match self {
-            SchemaState::Boolean => serde_json::json!({ "type": "boolean" }),
-            SchemaState::Null => serde_json::json!({ "type": "null" }),
-            SchemaState::Initial | SchemaState::Indefinite => serde_json::json!({}),
-            SchemaState::String(string_type) => string_type.to_json_schema(),
-            SchemaState::Number(number_type) => number_type.to_json_schema(),
-            SchemaState::Nullable(inner) => {
-                let mut inner_schema = inner.to_json_schema();
-
-                // Convert single type to array with null
-                if let Some(type_value) = inner_schema.get("type") {
-                    if let Some(type_str) = type_value.as_str() {
-                        inner_schema["type"] = serde_json::json!([type_str, "null"]);
-                    }
-                }
-
-                inner_schema
-            }
-            SchemaState::Array { schema, .. } => {
-                serde_json::json!({
-                    "type": "array",
-                    "items": schema.to_json_schema()
-                })
-            }
-            SchemaState::Object { required, optional } => {
-                let mut properties = serde_json::Map::new();
-                let mut required_fields = Vec::new();
-
-                // Add required fields
-                for (key, schema) in required {
-                    properties.insert(key.clone(), schema.to_json_schema());
-                    required_fields.push(key.clone());
-                }
-
-                // Add optional fields
-                for (key, schema) in optional {
-                    properties.insert(key.clone(), schema.to_json_schema());
-                }
-
-                serde_json::json!({
-                    "type": "object",
-                    "properties": properties,
-                    "required": required_fields,
-                    "additionalProperties": false
-                })
-            }
-        }
+        self.try_to_json_schema()
+            .unwrap_or_else(|err| panic!("Unable to convert schema: {}", err))
     }
 }
 
@@ -833,6 +896,42 @@ mod tests {
 
         pub fn assert_schema_equals(schema: &SchemaState, expected: serde_json::Value) {
             assert_eq!(schema.to_json_schema(), expected);
+        }
+    }
+
+    mod nesting_budget_tests {
+        use super::*;
+
+        fn nested_schema() -> SchemaState {
+            SchemaState::Nullable(Box::new(SchemaState::Array {
+                min_length: 0,
+                max_length: 0,
+                schema: Box::new(SchemaState::Null),
+            }))
+        }
+
+        #[test]
+        fn pretty_rendering_enforces_nesting_budget() {
+            let schema = nested_schema();
+
+            assert!(schema
+                .try_to_string_pretty_with_budget(NestingBudget::new(1))
+                .is_err());
+            assert!(SchemaState::Null
+                .try_to_string_pretty_with_budget(NestingBudget::new(0))
+                .is_ok());
+        }
+
+        #[test]
+        fn json_rendering_enforces_nesting_budget() {
+            let schema = nested_schema();
+
+            assert!(schema
+                .try_to_json_schema_with_budget(NestingBudget::new(1))
+                .is_err());
+            assert!(SchemaState::Null
+                .try_to_json_schema_document_with_budget(NestingBudget::new(0))
+                .is_ok());
         }
     }
 

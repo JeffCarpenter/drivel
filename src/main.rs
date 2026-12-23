@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand};
-use drivel::{SchemaState, ToJsonSchema};
+use drivel::SchemaState;
+use jemallocator::Jemalloc;
 use serde_json::Value;
 use serde_yaml2;
-use jemallocator::Jemalloc;
 
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
@@ -108,7 +108,13 @@ fn main() {
         };
 
         if let Ok(json) = parse_json_or_yaml(&input) {
-            drivel::infer_schema(json, &opts)
+            match drivel::try_infer_schema(json, &opts) {
+                Ok(schema) => schema,
+                Err(err) => {
+                    eprintln!("Error inferring schema: {}", err);
+                    std::process::exit(1);
+                }
+            }
         } else {
             // unable to parse input as single document; try line-based format
             let values = input
@@ -124,7 +130,13 @@ fn main() {
                     }
                 })
                 .collect();
-            drivel::infer_schema_from_iter(values, &opts)
+            match drivel::try_infer_schema_from_iter(values, &opts) {
+                Ok(schema) => schema,
+                Err(err) => {
+                    eprintln!("Error inferring schema: {}", err);
+                    std::process::exit(1);
+                }
+            }
         }
     };
 
@@ -149,17 +161,35 @@ fn main() {
                 }
             };
 
-            let result = drivel::produce(&schema, n_repeat);
+            let result = match drivel::try_produce(&schema, n_repeat) {
+                Ok(result) => result,
+                Err(err) => {
+                    eprintln!("Error producing data: {}", err);
+                    std::process::exit(1);
+                }
+            };
             let stdout = std::io::stdout();
             serde_json::to_writer_pretty(stdout, &result).unwrap();
         }
         Mode::Describe { json_schema } => {
             if *json_schema {
-                let json_schema = schema.to_json_schema_document();
+                let json_schema = match schema.try_to_json_schema_document() {
+                    Ok(json_schema) => json_schema,
+                    Err(err) => {
+                        eprintln!("Error rendering JSON Schema: {}", err);
+                        std::process::exit(1);
+                    }
+                };
                 let stdout = std::io::stdout();
                 serde_json::to_writer_pretty(stdout, &json_schema).unwrap();
             } else {
-                println!("{}", schema.to_string_pretty());
+                match schema.try_to_string_pretty() {
+                    Ok(description) => println!("{}", description),
+                    Err(err) => {
+                        eprintln!("Error rendering schema: {}", err);
+                        std::process::exit(1);
+                    }
+                }
             }
         }
     }

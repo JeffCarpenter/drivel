@@ -1,4 +1,7 @@
-use crate::schema::{NumberType, SchemaState, StringType};
+use crate::{
+    schema::{NumberType, SchemaState, StringType},
+    NestingBudget, NestingDepthError,
+};
 use serde_json::{Map, Value};
 use std::fmt;
 
@@ -28,13 +31,38 @@ impl fmt::Display for ParseSchemaError {
 
 impl std::error::Error for ParseSchemaError {}
 
+impl From<NestingDepthError> for ParseSchemaError {
+    fn from(value: NestingDepthError) -> Self {
+        Self::ValidationFailed(value.to_string())
+    }
+}
+
 pub fn parse_json_schema(schema_json: &Value) -> Result<SchemaState, ParseSchemaError> {
+    parse_json_schema_with_budget(schema_json, NestingBudget::default())
+}
+
+/// Parses JSON Schema while enforcing the supplied nesting budget.
+pub fn parse_json_schema_with_budget(
+    schema_json: &Value,
+    budget: NestingBudget,
+) -> Result<SchemaState, ParseSchemaError> {
+    parse_json_schema_inner(schema_json, budget, 0)
+}
+
+fn parse_json_schema_inner(
+    schema_json: &Value,
+    budget: NestingBudget,
+    depth: usize,
+) -> Result<SchemaState, ParseSchemaError> {
+    budget.check(depth)?;
     let schema_obj = schema_json
         .as_object()
         .ok_or_else(|| ParseSchemaError::InvalidSchema("Schema must be an object".to_string()))?;
 
     if let Some(any_of) = schema_obj.get("anyOf") {
-        if let Some(nullable_schema) = try_parse_nullable_anyof_oneof(any_of)? {
+        if let Some(nullable_schema) =
+            try_parse_nullable_anyof_oneof(any_of, budget, depth)?
+        {
             return Ok(nullable_schema);
         }
         return Err(ParseSchemaError::UnsupportedFeature(
@@ -43,7 +71,9 @@ pub fn parse_json_schema(schema_json: &Value) -> Result<SchemaState, ParseSchema
     }
 
     if let Some(one_of) = schema_obj.get("oneOf") {
-        if let Some(nullable_schema) = try_parse_nullable_anyof_oneof(one_of)? {
+        if let Some(nullable_schema) =
+            try_parse_nullable_anyof_oneof(one_of, budget, depth)?
+        {
             return Ok(nullable_schema);
         }
         return Err(ParseSchemaError::UnsupportedFeature(
@@ -59,9 +89,9 @@ pub fn parse_json_schema(schema_json: &Value) -> Result<SchemaState, ParseSchema
 
     // Handle nullable types (arrays) vs single types (strings)
     if let Some(type_array) = type_field.as_array() {
-        parse_nullable_type(schema_obj, type_array)
+        parse_nullable_type(schema_obj, type_array, budget, depth)
     } else if let Some(type_str) = type_field.as_str() {
-        parse_single_type(schema_obj, type_str)
+        parse_single_type(schema_obj, type_str, budget, depth)
     } else {
         Err(ParseSchemaError::InvalidSchema(
             "Type field must be a string or array".to_string(),
@@ -72,6 +102,8 @@ pub fn parse_json_schema(schema_json: &Value) -> Result<SchemaState, ParseSchema
 fn parse_single_type(
     schema_obj: &Map<String, Value>,
     type_str: &str,
+    budget: NestingBudget,
+    depth: usize,
 ) -> Result<SchemaState, ParseSchemaError> {
     match type_str {
         "string" => parse_string_type(schema_obj),
@@ -79,8 +111,8 @@ fn parse_single_type(
         "integer" => parse_number_type(schema_obj, true),
         "boolean" => Ok(SchemaState::Boolean),
         "null" => Ok(SchemaState::Null),
-        "object" => parse_object_type(schema_obj),
-        "array" => parse_array_type(schema_obj),
+        "object" => parse_object_type(schema_obj, budget, depth),
+        "array" => parse_array_type(schema_obj, budget, depth),
         _ => Err(ParseSchemaError::UnsupportedFeature(format!(
             "Type '{}' not supported yet",
             type_str
@@ -91,6 +123,8 @@ fn parse_single_type(
 fn parse_nullable_type(
     schema_obj: &Map<String, Value>,
     type_array: &[Value],
+    budget: NestingBudget,
+    depth: usize,
 ) -> Result<SchemaState, ParseSchemaError> {
     if type_array.len() != 2 {
         return Err(ParseSchemaError::UnsupportedFeature(
@@ -131,12 +165,15 @@ fn parse_nullable_type(
         )
     })?;
 
-    let inner_schema = parse_single_type(schema_obj, inner_type)?;
+    let inner_depth = budget.descend(depth)?;
+    let inner_schema = parse_single_type(schema_obj, inner_type, budget, inner_depth)?;
     Ok(SchemaState::Nullable(Box::new(inner_schema)))
 }
 
 fn try_parse_nullable_anyof_oneof(
     schema_array: &Value,
+    budget: NestingBudget,
+    depth: usize,
 ) -> Result<Option<SchemaState>, ParseSchemaError> {
     let array = require_array(schema_array, "anyOf/oneOf")?;
 
@@ -172,7 +209,8 @@ fn try_parse_nullable_anyof_oneof(
         let type_field = type_obj.get("type").unwrap();
         let type_str = type_field.as_str().unwrap();
 
-        let inner_schema = parse_single_type(type_obj, type_str)?;
+        let inner_depth = budget.descend(depth)?;
+        let inner_schema = parse_single_type(type_obj, type_str, budget, inner_depth)?;
         Ok(Some(SchemaState::Nullable(Box::new(inner_schema))))
     } else {
         Ok(None) // Not a nullable pattern
@@ -372,12 +410,17 @@ fn warn_about_unsupported_number_features(schema_obj: &Map<String, Value>) {
     }
 }
 
-fn parse_object_type(schema_obj: &Map<String, Value>) -> Result<SchemaState, ParseSchemaError> {
+fn parse_object_type(
+    schema_obj: &Map<String, Value>,
+    budget: NestingBudget,
+    depth: usize,
+) -> Result<SchemaState, ParseSchemaError> {
     let empty_map = serde_json::Map::new();
     let properties = get_object_field(schema_obj, "properties")?.unwrap_or(&empty_map);
 
     let required_names = parse_required_field_names(schema_obj)?;
-    let (required_fields, optional_fields) = parse_object_properties(properties, &required_names)?;
+    let (required_fields, optional_fields) =
+        parse_object_properties(properties, &required_names, budget, depth)?;
 
     warn_about_unsupported_object_features(schema_obj);
 
@@ -407,12 +450,15 @@ fn parse_required_field_names(
 fn parse_object_properties(
     properties: &Map<String, Value>,
     required_names: &std::collections::HashSet<String>,
+    budget: NestingBudget,
+    depth: usize,
 ) -> Result<ObjectProperties, ParseSchemaError> {
     let mut required_fields = std::collections::HashMap::new();
     let mut optional_fields = std::collections::HashMap::new();
 
     for (property_name, property_schema) in properties {
-        let parsed_schema = parse_json_schema(property_schema)?;
+        let property_depth = budget.descend(depth)?;
+        let parsed_schema = parse_json_schema_inner(property_schema, budget, property_depth)?;
 
         if required_names.contains(property_name) {
             required_fields.insert(property_name.clone(), parsed_schema);
@@ -438,13 +484,18 @@ fn warn_about_unsupported_object_features(schema_obj: &Map<String, Value>) {
     }
 }
 
-fn parse_array_type(schema_obj: &Map<String, Value>) -> Result<SchemaState, ParseSchemaError> {
+fn parse_array_type(
+    schema_obj: &Map<String, Value>,
+    budget: NestingBudget,
+    depth: usize,
+) -> Result<SchemaState, ParseSchemaError> {
     // Parse the items schema
     let items_schema = schema_obj.get("items").ok_or_else(|| {
         ParseSchemaError::InvalidSchema("Array schema must have an 'items' field".to_string())
     })?;
 
-    let parsed_items_schema = parse_json_schema(items_schema)?;
+    let item_depth = budget.descend(depth)?;
+    let parsed_items_schema = parse_json_schema_inner(items_schema, budget, item_depth)?;
 
     // Parse array constraints
     let (min_items, max_items) = parse_array_constraints(schema_obj)?;
@@ -1305,6 +1356,34 @@ mod tests {
                     .to_string()
                     .contains("minItems cannot be greater than maxItems"));
             }
+        }
+
+        #[test]
+        fn rejects_schema_beyond_nesting_budget() {
+            let schema = json!({
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "items": {"type": "null"}
+                }
+            });
+
+            assert!(matches!(
+                parse_json_schema_with_budget(&schema, NestingBudget::new(1)),
+                Err(ParseSchemaError::ValidationFailed(message))
+                    if message.contains("nesting depth")
+            ));
+            assert!(parse_json_schema(&schema).is_ok());
+        }
+
+        #[test]
+        fn nesting_budget_ignores_untraversed_metadata() {
+            let schema = json!({
+                "type": "string",
+                "default": [[[["metadata"]]]]
+            });
+
+            assert!(parse_json_schema_with_budget(&schema, NestingBudget::new(0)).is_ok());
         }
     }
 }

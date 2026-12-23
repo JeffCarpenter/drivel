@@ -11,7 +11,7 @@ use rand::{random, thread_rng, Rng};
 use rayon::prelude::*;
 use serde_json::Number;
 
-use crate::{NumberType, SchemaState, StringType};
+use crate::{NestingBudget, NestingDepthError, NumberType, SchemaState, StringType};
 
 fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) -> serde_json::Value {
     match schema {
@@ -205,5 +205,41 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
 /// // Output: [23, 58, 12]
 /// ```
 pub fn produce(schema: &SchemaState, repeat_n: usize) -> serde_json::Value {
-    produce_inner(schema, repeat_n, 0)
+    try_produce(schema, repeat_n).unwrap_or_else(|err| panic!("Unable to produce data: {}", err))
+}
+
+/// Produces a JSON value using the default nesting budget.
+pub fn try_produce(
+    schema: &SchemaState,
+    repeat_n: usize,
+) -> Result<serde_json::Value, NestingDepthError> {
+    try_produce_with_budget(schema, repeat_n, NestingBudget::default())
+}
+
+/// Produces a JSON value while enforcing the supplied nesting budget.
+pub fn try_produce_with_budget(
+    schema: &SchemaState,
+    repeat_n: usize,
+    budget: NestingBudget,
+) -> Result<serde_json::Value, NestingDepthError> {
+    budget.check_schema(schema)?;
+    Ok(produce_inner(schema, repeat_n, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_enforces_nesting_budget() {
+        let schema = SchemaState::Nullable(Box::new(SchemaState::Nullable(Box::new(
+            SchemaState::Null,
+        ))));
+
+        assert!(try_produce_with_budget(&schema, 1, NestingBudget::new(1)).is_err());
+        assert_eq!(
+            try_produce_with_budget(&SchemaState::Null, 1, NestingBudget::new(0)),
+            Ok(serde_json::Value::Null)
+        );
+    }
 }
