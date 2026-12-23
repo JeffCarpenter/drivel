@@ -92,8 +92,7 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
                 }
                 StringType::Enum { variants } => {
                     if variants.is_empty() {
-                        // Manually constructed empty enums have no valid member to produce.
-                        // `produce` is infallible, so use a deterministic empty-string fallback.
+                        // An empty enum has no valid member to produce.
                         String::new()
                     } else {
                         let variants_vec = variants.iter().cloned().collect::<Vec<_>>();
@@ -180,22 +179,17 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
     }
 }
 
-/// Produces a JSON value based on the given schema.
-///
-/// This function generates a JSON value based on the provided schema state.
+/// Produces a `serde_json::Value` based on the given schema.
 ///
 /// # Arguments
 ///
 /// * `schema` - The schema state to produce JSON values for.
 /// * `repeat_n` - The number of times to repeat generation (used for arrays at the JSON root).
 ///
-/// # Returns
+/// # Empty enums
 ///
-/// # Malformed schemas
-///
-/// A manually constructed string enum with no variants has no valid member to produce. Since this
-/// function is infallible, it returns a deterministic empty JSON string for that malformed state.
-/// JSON Schema parsing continues to reject empty enums before they reach generation.
+/// If generation reaches an empty string enum constructed through the Rust API, it emits an empty
+/// JSON string (`""`) for that value. JSON Schema parsing rejects empty string enums.
 ///
 /// # Examples
 ///
