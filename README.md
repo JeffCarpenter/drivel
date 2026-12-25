@@ -45,6 +45,33 @@ Options:
   -V, --version                        Print version
 ```
 
+## Generation bounds
+
+With `--from-schema produce`, an omitted maximum gives a default upper
+endpoint of 32 characters or 16 array items. A higher minimum raises that
+endpoint to the minimum. For example, these commands produce exactly 40
+characters and 20 booleans.
+
+```sh
+echo '{"type":"string","minLength":40}' | drivel --from-schema produce
+echo '{"type":"array","minItems":20,"items":{"type":"boolean"}}' | drivel --from-schema produce
+```
+
+- String lengths count Unicode code points. String enums retain only members
+  within bounds. Length assertions take priority over format annotations.
+  Explicit root repetition (`-n` greater than one) still overrides array length.
+- Integer bounds round inward to the available signed 64-bit integers.
+  For example, the inclusive range from -2.8 to 1.2 admits -2 through 1.
+- Numbers use finite `f64` values. Inclusive and exclusive bounds intersect.
+  An exclusive endpoint moves to the next admissible value. Missing bounds
+  default to -1e10 or 1e10, extended to include a supplied endpoint.
+- Parsing rejects empty representable intervals and unsupported `multipleOf`
+  constraints. Collection capacity checks do not impose a memory budget.
+
+The bounds tests validate serialized samples against the input schemas
+using the independent `jsonschema` Draft 2020-12 validator. To run a larger
+sample, use `PROPTEST_CASES=4096 cargo test --locked --test generation_bounds`.
+
 ## Examples
 
 Consider a JSON (or YAML) file `input.json`:

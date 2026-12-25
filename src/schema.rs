@@ -1269,7 +1269,7 @@ mod tests {
 
             #[test]
             fn float_single_value_to_json_schema() {
-                let schema = number_schema(float_range(3.14, 3.14));
+                let schema = number_schema(float_range(3.25, 3.25));
                 assert_schema_equals(
                     &schema,
                     json!({
