@@ -63,10 +63,12 @@ pub(crate) fn infer_string_type(s: &str) -> StringType {
         }
     }
 
+    let chars_seen: Vec<_> = s.chars().collect();
+    let length = chars_seen.len();
     StringType::Unknown {
         strings_seen: vec![s.to_owned()],
-        chars_seen: s.chars().collect(),
-        min_length: Some(s.len()),
-        max_length: Some(s.len()),
+        chars_seen,
+        min_length: Some(length),
+        max_length: Some(length),
     }
 }

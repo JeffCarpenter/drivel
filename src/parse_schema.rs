@@ -1,5 +1,5 @@
 use crate::schema::{escape_terminal_text, NumberType, SchemaState, StringType};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 use std::fmt;
 
 type ObjectProperties = (
@@ -163,7 +163,7 @@ fn try_parse_nullable_anyof_oneof(
                 if type_str == "null" {
                     null_schema = Some(item);
                 } else if type_schema.is_none() {
-                    type_schema = Some(item);
+                    type_schema = Some((item_obj, type_str));
                 } else {
                     return Ok(None); // Multiple non-null types, not a simple nullable pattern
                 }
@@ -175,11 +175,7 @@ fn try_parse_nullable_anyof_oneof(
         }
     }
 
-    if null_schema.is_some() && type_schema.is_some() {
-        let type_obj = type_schema.unwrap().as_object().unwrap();
-        let type_field = type_obj.get("type").unwrap();
-        let type_str = type_field.as_str().unwrap();
-
+    if let (Some(_), Some((type_obj, type_str))) = (null_schema, type_schema) {
         let inner_schema = parse_single_type(type_obj, type_str)?;
         Ok(Some(SchemaState::Nullable(Box::new(inner_schema))))
     } else {
@@ -191,7 +187,7 @@ fn parse_string_type(schema_obj: &Map<String, Value>) -> Result<SchemaState, Par
     let (min_length, max_length) = parse_string_length_constraints(schema_obj)?;
 
     if let Some(enum_value) = schema_obj.get("enum") {
-        parse_string_enum(enum_value)
+        parse_string_enum(enum_value, min_length, max_length)
     } else if let Some(format_value) = schema_obj.get("format") {
         parse_string_with_format(format_value, min_length, max_length)
     } else {
@@ -219,8 +215,8 @@ fn validate_min_max_constraint<T: PartialOrd>(
 fn parse_string_length_constraints(
     schema_obj: &Map<String, Value>,
 ) -> Result<(Option<usize>, Option<usize>), ParseSchemaError> {
-    let min_length = parse_optional_usize_field(schema_obj, "minLength")?;
-    let max_length = parse_optional_usize_field(schema_obj, "maxLength")?;
+    let min_length = parse_length::<u8>(schema_obj, "minLength")?;
+    let max_length = parse_length::<u8>(schema_obj, "maxLength")?;
 
     validate_min_max_constraint(
         min_length,
@@ -237,6 +233,21 @@ fn parse_string_with_format(
     max_length: Option<usize>,
 ) -> Result<SchemaState, ParseSchemaError> {
     let format_str = require_string(format_value, "Format field")?;
+
+    // Draft 2020-12 treats format as an annotation by default. Specialized
+    // generators do not store lengths, so prioritize explicit assertions.
+    if min_length.unwrap_or(0) > 0 || max_length.is_some() {
+        let lengths = min_length.unwrap_or(0)..=max_length.unwrap_or(usize::MAX);
+        match format_str {
+            "uuid" if lengths.contains(&36) => return Ok(SchemaState::String(StringType::UUID)),
+            "date" if lengths.contains(&10) => return Ok(SchemaState::String(StringType::IsoDate)),
+            _ => (),
+        }
+        eprintln!("Warning: generating a length-constrained string without enforcing format");
+        return Ok(SchemaState::String(create_unknown_string_type(
+            min_length, max_length,
+        )));
+    }
 
     match format_str {
         "email" => Ok(SchemaState::String(StringType::Email)),
@@ -271,113 +282,144 @@ fn create_unknown_string_type(min_length: Option<usize>, max_length: Option<usiz
     }
 }
 
-fn parse_string_enum(enum_value: &Value) -> Result<SchemaState, ParseSchemaError> {
+fn parse_string_enum(
+    enum_value: &Value,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+) -> Result<SchemaState, ParseSchemaError> {
     let enum_array = require_array(enum_value, "Enum field")?;
     let mut variants = std::collections::HashSet::new();
 
+    let lengths = min_length.unwrap_or(0)..=max_length.unwrap_or(usize::MAX);
     for item in enum_array {
         let string_value = require_string(item, "All enum values")?;
-        variants.insert(string_value.to_string());
+        let len = string_value.chars().count();
+        if lengths.contains(&len) {
+            variants.insert(string_value.to_string());
+        }
     }
 
     let string_type = StringType::try_enum(variants).map_err(|_| {
-        ParseSchemaError::ValidationFailed("enum array cannot be empty".to_string())
+        let message = if enum_array.is_empty() {
+            "enum array cannot be empty"
+        } else {
+            "no string enum member satisfies the length constraints"
+        };
+        ParseSchemaError::ValidationFailed(message.to_string())
     })?;
 
     Ok(SchemaState::String(string_type))
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Lower,
+    Upper,
+}
+
+fn integer_bound(n: &Number, side: Side, exclusive: bool) -> Option<i128> {
+    // Keep integer literals exact above 2^53. Use a wider domain until the
+    // intersection with i64 so out-of-range bounds cannot saturate to a valid i64.
+    let value = match n.as_i128() {
+        Some(value) => value,
+        None => {
+            let x = n.as_f64()?;
+            if x.fract() != 0.0 {
+                return Some(match side {
+                    Side::Lower => x.ceil() as i128,
+                    Side::Upper => x.floor() as i128,
+                });
+            }
+            x as i128
+        }
+    };
+    Some(match side {
+        Side::Lower if exclusive => value.saturating_add(1),
+        Side::Upper if exclusive => value.saturating_sub(1),
+        _ => value,
+    })
+}
+
+fn float_bound(n: &Number, side: Side, exclusive: bool) -> Option<f64> {
+    let x = n.as_f64()?;
+    // If converting an integer literal already rounded inward, do not
+    // skip another float for an exclusive bound. Correct outward rounding.
+    let rounded = n
+        .as_i128()
+        .map_or(std::cmp::Ordering::Equal, |i| (x as i128).cmp(&i));
+    Some(match side {
+        Side::Lower if rounded.is_lt() || (rounded.is_eq() && exclusive) => x.next_up(),
+        Side::Upper if rounded.is_gt() || (rounded.is_eq() && exclusive) => x.next_down(),
+        _ => x,
+    })
+}
+
+fn parse_number_constraints<T: PartialOrd>(
+    obj: &Map<String, Value>,
+    mut min: T,
+    mut max: T,
+    bound: fn(&Number, Side, bool) -> Option<T>,
+) -> Result<(T, T), ParseSchemaError> {
+    for (key, side, exclusive) in [
+        ("minimum", Side::Lower, false),
+        ("maximum", Side::Upper, false),
+        ("exclusiveMinimum", Side::Lower, true),
+        ("exclusiveMaximum", Side::Upper, true),
+    ] {
+        if let Some(value) = obj.get(key) {
+            let n = value.as_number().ok_or_else(|| {
+                ParseSchemaError::InvalidSchema(format!("{key} must be a number"))
+            })?;
+            let endpoint = bound(n, side, exclusive).ok_or_else(|| {
+                ParseSchemaError::UnsupportedFeature(format!("{key} exceeds numeric precision"))
+            })?;
+            match side {
+                Side::Lower if endpoint > min => min = endpoint,
+                Side::Upper if endpoint < max => max = endpoint,
+                _ => (),
+            }
+        }
+    }
+    if min > max {
+        return Err(ParseSchemaError::ValidationFailed(
+            "minimum cannot be greater than maximum after applying bounds".to_string(),
+        ));
+    }
+    Ok((min, max))
 }
 
 fn parse_number_type(
     schema_obj: &Map<String, Value>,
     is_integer: bool,
 ) -> Result<SchemaState, ParseSchemaError> {
-    let (min_value, max_value) = parse_number_constraints(schema_obj)?;
-    warn_about_unsupported_number_features(schema_obj);
-
-    if is_integer {
-        let min = min_value.map(|v| v as i64).unwrap_or(i64::MIN);
-        let max = max_value.map(|v| v as i64).unwrap_or(i64::MAX);
-        Ok(SchemaState::Number(NumberType::Integer { min, max }))
-    } else {
-        let min = min_value.unwrap_or(f64::NEG_INFINITY);
-        let max = max_value.unwrap_or(f64::INFINITY);
-
-        // Validate that finite ranges don't cause overflow in random generation
-        if min.is_finite() && max.is_finite() {
-            let range_size = max - min;
-            if !range_size.is_finite() || range_size <= 0.0 {
-                return Err(ParseSchemaError::ValidationFailed(
-                    "Invalid floating point range: range too large or invalid".to_string(),
-                ));
-            }
-        }
-
-        Ok(SchemaState::Number(NumberType::Float { min, max }))
-    }
-}
-
-fn parse_number_constraints(
-    schema_obj: &Map<String, Value>,
-) -> Result<(Option<f64>, Option<f64>), ParseSchemaError> {
-    let mut min_value = parse_numeric_field(schema_obj, "minimum")?;
-    let mut max_value = parse_numeric_field(schema_obj, "maximum")?;
-
-    // Handle exclusive bounds by treating them as inclusive bounds (with warning)
-    if let Some(exclusive_min) = parse_numeric_field(schema_obj, "exclusiveMinimum")? {
-        if min_value.is_some() {
-            return Err(ParseSchemaError::InvalidSchema(
-                "Cannot specify both minimum and exclusiveMinimum".to_string(),
-            ));
-        }
-        // Treat exclusive minimum as inclusive minimum (as indicated by warning)
-        min_value = Some(exclusive_min);
-    }
-
-    if let Some(exclusive_max) = parse_numeric_field(schema_obj, "exclusiveMaximum")? {
-        if max_value.is_some() {
-            return Err(ParseSchemaError::InvalidSchema(
-                "Cannot specify both maximum and exclusiveMaximum".to_string(),
-            ));
-        }
-        // Treat exclusive maximum as inclusive maximum (as indicated by warning)
-        max_value = Some(exclusive_max);
-    }
-
-    validate_min_max_constraint(
-        min_value,
-        max_value,
-        "minimum cannot be greater than maximum",
-    )?;
-
-    Ok((min_value, max_value))
-}
-
-fn parse_numeric_field(
-    schema_obj: &Map<String, Value>,
-    field_name: &str,
-) -> Result<Option<f64>, ParseSchemaError> {
-    if let Some(value) = schema_obj.get(field_name) {
-        let number = value.as_f64().ok_or_else(|| {
-            ParseSchemaError::InvalidSchema(format!("{} must be a number", field_name))
-        })?;
-        Ok(Some(number))
-    } else {
-        Ok(None)
-    }
-}
-
-fn warn_about_unsupported_number_features(schema_obj: &Map<String, Value>) {
-    if schema_obj.contains_key("exclusiveMinimum") {
-        eprintln!("Warning: exclusiveMinimum not supported, treating as inclusive minimum");
-    }
-
-    if schema_obj.contains_key("exclusiveMaximum") {
-        eprintln!("Warning: exclusiveMaximum not supported, treating as inclusive maximum");
-    }
-
     if schema_obj.contains_key("multipleOf") {
-        eprintln!("Warning: multipleOf constraint not supported, ignoring");
+        return Err(ParseSchemaError::UnsupportedFeature(
+            "multipleOf".to_string(),
+        ));
     }
+
+    let number = if is_integer {
+        let (min, max) = parse_number_constraints(
+            schema_obj,
+            i128::from(i64::MIN),
+            i128::from(i64::MAX),
+            integer_bound,
+        )?;
+        NumberType::Integer {
+            min: min as i64,
+            max: max as i64,
+        }
+    } else {
+        let (min, max) =
+            parse_number_constraints(schema_obj, f64::NEG_INFINITY, f64::INFINITY, float_bound)?;
+        if min == f64::INFINITY || max == f64::NEG_INFINITY {
+            return Err(ParseSchemaError::ValidationFailed(
+                "no finite number satisfies the bounds".to_string(),
+            ));
+        }
+        NumberType::Float { min, max }
+    };
+    Ok(SchemaState::Number(number))
 }
 
 fn parse_object_type(schema_obj: &Map<String, Value>) -> Result<SchemaState, ParseSchemaError> {
@@ -470,8 +512,8 @@ fn parse_array_type(schema_obj: &Map<String, Value>) -> Result<SchemaState, Pars
 fn parse_array_constraints(
     schema_obj: &Map<String, Value>,
 ) -> Result<(usize, usize), ParseSchemaError> {
-    let min_items_opt = parse_optional_usize_field(schema_obj, "minItems")?;
-    let max_items_opt = parse_optional_usize_field(schema_obj, "maxItems")?;
+    let min_items_opt = parse_length::<Value>(schema_obj, "minItems")?;
+    let max_items_opt = parse_length::<Value>(schema_obj, "maxItems")?;
 
     validate_min_max_constraint(
         min_items_opt,
@@ -480,23 +522,35 @@ fn parse_array_constraints(
     )?;
 
     let min_items = min_items_opt.unwrap_or(0);
-    let max_items = max_items_opt.unwrap_or(/* sane default */ 16);
+    let max_items = max_items_opt.unwrap_or(min_items.max(16));
 
     Ok((min_items, max_items))
 }
 
-fn parse_optional_usize_field(
+fn parse_length<T>(
     schema_obj: &Map<String, Value>,
     field_name: &str,
 ) -> Result<Option<usize>, ParseSchemaError> {
-    if let Some(value) = schema_obj.get(field_name) {
-        let number = value.as_u64().ok_or_else(|| {
-            ParseSchemaError::InvalidSchema(format!("{} must be a number", field_name))
-        })?;
-        Ok(Some(number as usize))
-    } else {
-        Ok(None)
-    }
+    let Some(value) = schema_obj.get(field_name) else {
+        return Ok(None);
+    };
+    // JSON Schema also considers 2.0 an integer. Check representability before
+    // casting so a large endpoint cannot wrap or saturate on this target.
+    let count = value.as_number().and_then(|n| {
+        n.as_i128()
+            .or_else(|| n.as_f64().filter(|x| x.fract() == 0.0).map(|x| x as i128))
+    });
+    let length = count.and_then(|n| usize::try_from(n).ok()).ok_or_else(|| {
+        ParseSchemaError::InvalidSchema(format!(
+            "{field_name} must be a nonnegative integer fitting usize"
+        ))
+    })?;
+    // A Vec<T> cannot address more than isize::MAX bytes, even when
+    // the item count itself fits in usize.
+    std::alloc::Layout::array::<T>(length).map_err(|_| {
+        ParseSchemaError::UnsupportedFeature(format!("{field_name} exceeds collection capacity"))
+    })?;
+    Ok(Some(length))
 }
 
 // Functional validation combinators
@@ -792,21 +846,24 @@ mod tests {
         fn parse_number_with_unsupported_constraints() {
             let schema = json!({"type": "number", "minimum": 5.0, "exclusiveMaximum": 10.0, "multipleOf": 2.5});
             let result = parse_json_schema(&schema);
-            assert_float_constraints(result, 5.0, 10.0);
+            assert!(matches!(
+                result,
+                Err(ParseSchemaError::UnsupportedFeature(_))
+            ));
         }
 
         #[test]
         fn parse_number_with_exclusive_minimum() {
             let schema = json!({"type": "number", "exclusiveMinimum": 1.5});
             let result = parse_json_schema(&schema);
-            assert_float_constraints(result, 1.5, f64::INFINITY);
+            assert_float_constraints(result, 1.5_f64.next_up(), f64::INFINITY);
         }
 
         #[test]
         fn parse_number_with_exclusive_maximum() {
             let schema = json!({"type": "number", "exclusiveMaximum": 99.9});
             let result = parse_json_schema(&schema);
-            assert_float_constraints(result, f64::NEG_INFINITY, 99.9);
+            assert_float_constraints(result, f64::NEG_INFINITY, 99.9_f64.next_down());
         }
 
         #[test]
@@ -814,38 +871,28 @@ mod tests {
             let schema =
                 json!({"type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 100.0});
             let result = parse_json_schema(&schema);
-            assert_float_constraints(result, 0.0, 100.0);
+            assert_float_constraints(result, 0.0_f64.next_up(), 100.0_f64.next_down());
         }
 
         #[test]
         fn parse_integer_with_exclusive_bounds() {
             let schema = json!({"type": "integer", "exclusiveMinimum": 5, "exclusiveMaximum": 20});
             let result = parse_json_schema(&schema);
-            assert_integer_constraints(result, 5, 20);
+            assert_integer_constraints(result, 6, 19);
         }
 
         #[test]
         fn parse_number_with_both_minimum_and_exclusive_minimum() {
             let schema = json!({"type": "number", "minimum": 5.0, "exclusiveMinimum": 10.0});
             let result = parse_json_schema(&schema);
-            assert!(result.is_err());
-            if let Err(err) = result {
-                assert!(err
-                    .to_string()
-                    .contains("Cannot specify both minimum and exclusiveMinimum"));
-            }
+            assert_float_constraints(result, 10.0_f64.next_up(), f64::INFINITY);
         }
 
         #[test]
         fn parse_number_with_both_maximum_and_exclusive_maximum() {
             let schema = json!({"type": "number", "maximum": 100.0, "exclusiveMaximum": 50.0});
             let result = parse_json_schema(&schema);
-            assert!(result.is_err());
-            if let Err(err) = result {
-                assert!(err
-                    .to_string()
-                    .contains("Cannot specify both maximum and exclusiveMaximum"));
-            }
+            assert_float_constraints(result, f64::NEG_INFINITY, 50.0_f64.next_down());
         }
 
         #[test]
@@ -853,7 +900,7 @@ mod tests {
             let schema = json!({"type": "number", "exclusiveMaximum": f64::MAX});
             let result = parse_json_schema(&schema);
             // Should parse successfully without crashing
-            assert_float_constraints(result, f64::NEG_INFINITY, f64::MAX);
+            assert_float_constraints(result, f64::NEG_INFINITY, f64::MAX.next_down());
         }
 
         #[test]
@@ -861,7 +908,7 @@ mod tests {
             let schema = json!({"type": "number", "exclusiveMinimum": f64::MIN});
             let result = parse_json_schema(&schema);
             // Should parse successfully without crashing
-            assert_float_constraints(result, f64::MIN, f64::INFINITY);
+            assert_float_constraints(result, f64::MIN.next_up(), f64::INFINITY);
         }
 
         #[test]
@@ -869,7 +916,7 @@ mod tests {
             let schema = json!({"type": "integer", "exclusiveMaximum": i64::MAX});
             let result = parse_json_schema(&schema);
             // Should parse successfully without crashing
-            assert_integer_constraints(result, i64::MIN, i64::MAX);
+            assert_integer_constraints(result, i64::MIN, i64::MAX - 1);
         }
 
         #[test]
@@ -877,7 +924,7 @@ mod tests {
             let schema = json!({"type": "integer", "exclusiveMinimum": i64::MIN});
             let result = parse_json_schema(&schema);
             // Should parse successfully without crashing
-            assert_integer_constraints(result, i64::MIN, i64::MAX);
+            assert_integer_constraints(result, i64::MIN + 1, i64::MAX);
         }
     }
 

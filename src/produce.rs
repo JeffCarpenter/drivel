@@ -32,6 +32,34 @@ fn validate_string_enums(schema: &SchemaState) -> Result<(), EmptyStringEnumErro
     }
 }
 
+fn sample_float(min: f64, max: f64) -> f64 {
+    // Only supply missing endpoints. A one-sided bound beyond the usual
+    // sampling window still admits its endpoint.
+    let lo = if min == f64::NEG_INFINITY {
+        max.min(-1e10)
+    } else {
+        min
+    };
+    let hi = if max == f64::INFINITY {
+        min.max(1e10)
+    } else {
+        max
+    };
+    if lo == hi {
+        return lo;
+    }
+
+    // rand's inclusive float sampler can overflow even for finite endpoints.
+    // Interpolate across zero without forming hi - lo, then correct roundoff.
+    let t = thread_rng().gen_range(0.0..=1.0);
+    let sample = if lo < 0.0 && hi > 0.0 {
+        lo * (1.0 - t) + hi * t
+    } else {
+        lo + (hi - lo) * t
+    };
+    sample.clamp(lo, hi)
+}
+
 fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) -> serde_json::Value {
     match schema {
         SchemaState::Initial | SchemaState::Null => serde_json::Value::Null,
@@ -87,7 +115,7 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
                     ..
                 } => {
                     let min = min_length.unwrap_or(0);
-                    let max = max_length.unwrap_or(32);
+                    let max = max_length.unwrap_or(min.max(32));
                     let take_n = if min != max {
                         thread_rng().gen_range(min..=max)
                     } else {
@@ -132,23 +160,8 @@ fn produce_inner(schema: &SchemaState, repeat_n: usize, current_depth: usize) ->
                 serde_json::Value::Number(Number::from(number))
             }
             NumberType::Float { min, max } => {
-                let number = if min != max {
-                    // Handle infinite bounds and very large ranges safely
-                    let safe_min = if min.is_infinite() { -1e10 } else { min };
-                    let safe_max = if max.is_infinite() { 1e10 } else { max };
-
-                    // Check if the range would cause overflow
-                    let range_size = safe_max - safe_min;
-                    if !range_size.is_finite() || range_size > 1e15 {
-                        // Use a reasonable fallback range
-                        thread_rng().gen_range(0.0..=1000.0)
-                    } else {
-                        thread_rng().gen_range(safe_min..=safe_max)
-                    }
-                } else {
-                    min
-                };
-                serde_json::Value::Number(Number::from_f64(number).unwrap())
+                let number = sample_float(min, max);
+                serde_json::Value::Number(Number::from_f64(number).expect("finite float sample"))
             }
         },
         SchemaState::Boolean => serde_json::Value::Bool(random()),
